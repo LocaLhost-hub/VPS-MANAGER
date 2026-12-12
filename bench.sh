@@ -13,7 +13,7 @@ if ! command -v curl >/dev/null 2>&1; then
     apt-get update -y >/dev/null 2>&1 && apt-get install -y curl >/dev/null 2>&1
 fi
 
-REAL_IF=$(ip -4 route show default | awk '/default/ {print $5}')
+REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 SSH_CONF="/etc/ssh/sshd_config"
 WG_CONF="/etc/wireguard/wg0.conf"
 UP_SCRIPT="/etc/wireguard/up.sh"
@@ -26,6 +26,19 @@ SSH_PORT=$(grep "^Port " "$SSH_CONF" 2>/dev/null | awk '{print $2}'); SSH_PORT=$
 WG_PORT=$(grep "ListenPort" "$WG_CONF" 2>/dev/null | awk '{print $3}'); WG_PORT=${WG_PORT:-51820}
 
 [ "$EUID" -ne 0 ] && echo "Запустите через sudo!" && exit 1
+
+get_ext_ip() {
+    local ip=""
+    for url in "https://api.ipify.org" "https://ifconfig.me" "http://eth0.me"; do
+        ip=$(curl -4 -fsS --connect-timeout 3 "$url" 2>/dev/null | tr -d '[:space:]')
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    ip=$(ip -4 addr show "$REAL_IF" 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -1)
+    echo "$ip"
+}
 
 # --- ОБРАБОТЧИК АВТООБНОВЛЕНИЯ GEOIP (ДЛЯ CRON) ---
 if [ "$1" == "update_geoip" ]; then
@@ -83,7 +96,8 @@ if [ "$1" == "backup_tg" ]; then
         if [ -f /root/.tg_config ]; then
             source /root/.tg_config
             if [ -n "$TOKEN" ] && [ -n "$ADMIN_ID" ]; then
-                HOST_IP=$(curl -4 -s --connect-timeout 3 eth0.me || hostname)
+                HOST_IP=$(get_ext_ip)
+                HOST_IP=${HOST_IP:-$(hostname)}
                 curl -s -F document=@"$ARCHIVE" \
                      -F caption="💾 Автобэкап VPS ($HOST_IP) — $(date '+%Y-%m-%d %H:%M')" \
                      "https://api.telegram.org/bot${TOKEN}/sendDocument?chat_id=${ADMIN_ID}" >/dev/null 2>&1
@@ -94,7 +108,7 @@ if [ "$1" == "backup_tg" ]; then
     exit 0
 fi
 
-CACHED_IP=$(curl -4 -s --connect-timeout 3 eth0.me || curl -4 -s --connect-timeout 3 ifconfig.me)
+CACHED_IP=$(get_ext_ip)
 
 # Применение изменений пиров WireGuard без разрыва текущих соединений
 reload_wg_peers() {
@@ -122,6 +136,7 @@ format_bytes() {
 generate_peer_config() {
     local NAME=$1; local IP=$2; local DNS_SRV=$3; local PUB_K=$4; local IS_ROUTER=$5
     local CP=$(wg genkey); local CB=$(echo "$CP" | wg pubkey)
+    [ -z "$CACHED_IP" ] && CACHED_IP=$(get_ext_ip)
     [ -n "$(tail -c 1 "$WG_CONF" 2>/dev/null)" ] && echo "" >> "$WG_CONF"
 
     echo "# Client: $NAME" >> "$WG_CONF"
@@ -152,9 +167,9 @@ show_infra() {
     echo "    \ \/ / |  ___/ \___ \  | |\/| | / /\ \ | . \` | / /\ \| | |_ |  __| |  _  / "
     echo "     \  /  | |     ____) | | |  | |/ ____ \| |\  |/ ____ \ |__| | |____| | \ \ "
     echo "      \/   |_|    |_____/  |_|  |_/_/    \_\_| \_/_/    \_\_____|______|_|  \_\\"
-    echo -e "                          \e[1;34m🔥 СИСТЕМА УПРАВЛЕНИЯ VPS v3.3 🔥\e[0m"
+    echo -e "                          \e[1;34m🔥 СИСТЕМА УПРАВЛЕНИЯ VPS v3.4 🔥\e[0m"
 
-    GW_IP=$(ip -4 route show default | awk '/default/ {print $3}')
+    GW_IP=$(ip -4 route show default | awk '/default/ {print $3; exit}')
     VPN_NET=$(grep "^Address" "$WG_CONF" 2>/dev/null | awk '{print $3}' | head -1)
 
     CURRENT_SSH_PORT=$(grep "^Port " "$SSH_CONF" 2>/dev/null | awk '{print $2}')
@@ -217,20 +232,21 @@ show_infra() {
     declare -A map_ports
     if [ -f "$UP_SCRIPT" ]; then
         while read -r line; do
+            [[ "$line" == *"-A PREROUTING"* ]] || continue
             if [[ "$line" =~ --dport\ ([0-9]+).*--to-destination\ ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+) ]]; then
                  ext_port="${BASH_REMATCH[1]}"
                  dest_ip="${BASH_REMATCH[2]}"
                  int_port="${BASH_REMATCH[3]}"
-                 if grep -q "dport $ext_port.*hitcount" "$UP_SCRIPT"; then p_icon="🛡️"; else p_icon=""; fi
+                 if grep -q "name PORT_${ext_port}\b" "$UP_SCRIPT"; then p_icon="🛡️"; else p_icon=""; fi
                  if [ "$ext_port" == "$int_port" ]; then
                      entry="${ext_port}${p_icon}"
                  else
                      entry="${ext_port}:${int_port}${p_icon}"
                  fi
-                 if [ -z "${map_ports[$dest_ip]}" ]; then 
+                 if [ -z "${map_ports[$dest_ip]}" ]; then
                     map_ports[$dest_ip]="$entry"
-                 else 
-                    if [[ "${map_ports[$dest_ip]}" != *"$entry"* ]]; then 
+                 else
+                    if [[ "${map_ports[$dest_ip]}" != *"$entry"* ]]; then
                         map_ports[$dest_ip]="${map_ports[$dest_ip]}, $entry"
                     fi
                  fi
@@ -371,7 +387,7 @@ EOF
                fi ;;
             4)
                IPSET_CONF="/etc/ipset/whitelist.conf"
-               REAL_IF=$(ip -4 route show default | awk '/default/ {print $5}')
+               REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 
                echo "Введите коды стран через пробел (например: ru by kz):"
                read -p "Страны: " COUNTRIES; [ -z "$COUNTRIES" ] && continue
@@ -397,13 +413,14 @@ EOF
                cat <<EOF >> "$UP_SCRIPT"
 if [ -s $IPSET_CONF ]; then
     ipset restore -! < $IPSET_CONF 2>/dev/null || true
-    iptables -I FORWARD -i $REAL_IF -m state --state NEW -m set ! --match-set whitelist src -j DROP # GeoIP
+    iptables -D FORWARD -i $REAL_IF -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null || true
+    iptables -I FORWARD 1 -i $REAL_IF -m state --state NEW -m set ! --match-set whitelist src -j DROP # GeoIP
 fi
 exit 0
 EOF
                ipset restore -! < "$IPSET_CONF" 2>/dev/null
                iptables -D FORWARD -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null
-               iptables -I FORWARD -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP
+               iptables -I FORWARD 1 -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP
                echo "$(date '+%Y-%m-%d %H:%M'): Включено вручную ($COUNTRIES)" >> /var/log/vps_geoip.log
                echo "✅ GeoIP фильтр включен."
                ;;
@@ -414,7 +431,7 @@ EOF
                rm -f /proc/net/xt_recent/* 2>/dev/null
                echo "✅ Защита портов ПОЛНОСТЬЮ снята." ;;
             6)
-               REAL_IF=$(ip -4 route show default | awk '/default/ {print $5}')
+               REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
                iptables -D FORWARD -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null
                ipset destroy whitelist 2>/dev/null
                rm -f /etc/ipset/whitelist.conf
@@ -529,13 +546,15 @@ EOF
                    while iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null; do :; done
                    VPN_SUB=$(grep "^Address" "$WG_CONF" 2>/dev/null | awk '{print $3}' | head -1 | sed 's/\.[0-9]*\//.0\//')
                    [ -n "$VPN_SUB" ] && while iptables -t nat -D POSTROUTING -d "$VPN_SUB" -o wg0 -j MASQUERADE 2>/dev/null; do :; done
-                   echo -e "✅ Реальные IP \e[1;32mВКЛЮЧЕНЫ\e[0m (MASQUERADE на wg0 удален без разрыва связи)."
+                   echo -e "✅ Реальные IP \e[1;32mВКЛЮЧЕНЫ\e[0m (MASQUERADE на wg0 удален; на роутере нужен PBR)."
                else
                    sed -i '/^exit 0/d' "$UP_SCRIPT"
+                   echo "iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true" >> "$UP_SCRIPT"
                    echo "iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE" >> "$UP_SCRIPT"
                    echo "exit 0" >> "$UP_SCRIPT"
+                   iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
                    iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
-                   echo -e "⚠️ Реальные IP \e[1;31mВЫКЛЮЧЕНЫ\e[0m (включен MASQUERADE на wg0)."
+                   echo -e "⚠️ Реальные IP \e[1;31mВЫКЛЮЧЕНЫ\e[0m (включен NAT/MASQUERADE на wg0)."
                fi
                ;;
             11)
@@ -813,11 +832,11 @@ apply_mirror_limit() {
     fi
 
     cat <<EOF >> "$UP_SCRIPT"
-tc class add dev wg0 parent 1:1 classid 1:$ID_CLASS htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 # Client:$NAME
-tc filter add dev wg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID_CLASS # Client:$NAME
+tc class add dev wg0 parent 1:1 classid 1:$ID_CLASS htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
+tc filter add dev wg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID_CLASS 2>/dev/null || true # Client:$NAME
 
-tc class add dev ifb0 parent 1:1 classid 1:$ID_CLASS htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 # Client:$NAME
-tc filter add dev ifb0 protocol ip parent 1:0 prio 1 u32 match ip src $IP flowid 1:$ID_CLASS # Client:$NAME
+tc class add dev ifb0 parent 1:1 classid 1:$ID_CLASS htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
+tc filter add dev ifb0 protocol ip parent 1:0 prio 1 u32 match ip src $IP flowid 1:$ID_CLASS 2>/dev/null || true # Client:$NAME
 EOF
 
     echo "exit 0" >> "$UP_SCRIPT"
@@ -826,7 +845,8 @@ EOF
 
 full_setup() {
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
-    REAL_IF=$(ip -4 route show default | awk '/default/ {print $5}')
+    REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
+    [ -z "$CACHED_IP" ] && CACHED_IP=$(get_ext_ip)
     clear
     echo -e "\e[1;32m=== 🛠 ПОЛНАЯ УСТАНОВКА СИСТЕМЫ ===\e[0m"
 
@@ -835,10 +855,10 @@ full_setup() {
         echo -e "1) 10.252.1.0/24\n2) 10.0.0.0/24\n3) 10.8.0.0/24\n4) 172.16.0.0/24\n5) 192.168.10.0/24"
         read -p "Выбор [1]: " WG_SUB_CHOICE
         case ${WG_SUB_CHOICE:-1} in
-            2) WG_SUBNET="10.0.0.0/24" ;; 
-            3) WG_SUBNET="10.8.0.0/24" ;; 
+            2) WG_SUBNET="10.0.0.0/24" ;;
+            3) WG_SUBNET="10.8.0.0/24" ;;
             4) WG_SUBNET="172.16.0.0/24" ;;
-            5) WG_SUBNET="192.168.10.0/24" ;; 
+            5) WG_SUBNET="192.168.10.0/24" ;;
             *) WG_SUBNET="10.252.1.0/24" ;;
         esac
         WG_BASE=$(echo "$WG_SUBNET" | cut -d. -f1-3)
@@ -853,13 +873,18 @@ full_setup() {
     echo -e "1) Quad9 (9.9.9.9)\n2) Google (8.8.8.8)\n3) Cloudflare (1.1.1.1)\n4) AdGuard (94.140.14.14)"
     read -p "Выбор [1]: " DNS_CHOICE
     case ${DNS_CHOICE:-1} in
-        2) USER_DNS="8.8.8.8" ;; 
-        3) USER_DNS="1.1.1.1" ;; 
+        2) USER_DNS="8.8.8.8" ;;
+        3) USER_DNS="1.1.1.1" ;;
         4) USER_DNS="94.140.14.14" ;;
         *) USER_DNS="9.9.9.9" ;;
     esac
 
-    echo -e "\n--- 3. Проброс портов ---"
+    echo -e "\n--- 3. Режим проброса портов ---"
+    echo -e "1) NAT / MASQUERADE на wg0 (работает сразу на любом роутере)"
+    echo -e "2) Реальные IP клиентов (требует настройки PBR на роутере)"
+    read -p "Выбор [1]: " NAT_MODE_CHOICE
+
+    echo -e "\n--- 4. Проброс портов ---"
     read -p "Введите порты (напр: 80 443 8443:443) или Enter для пропуска: " USER_PORTS
 
     echo -e "\n📦 Установка необходимых компонентов..."
@@ -894,7 +919,7 @@ EOF
     ufw --force reset
     ufw allow "$SSH_PORT/tcp"
     ufw allow "$WG_PORT/udp"
-    sed -i 's/DEFAULT_FORWARD_POLICY="DROP"/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+    sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
     echo "y" | ufw enable
 
     cp "$0" /usr/local/bin/vps
@@ -907,42 +932,50 @@ EOF
     cat <<EOF > "$UP_SCRIPT"
 #!/bin/bash
 # 1. ЯДРО
-sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 
 # 2. ОЧИСТКА ПРАВИЛ
 iptables -t nat -D POSTROUTING -s $WG_SUBNET -o $REAL_IF -j MASQUERADE 2>/dev/null || true
+iptables -t nat -D POSTROUTING -o $REAL_IF -j MASQUERADE 2>/dev/null || true
 iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
-# Сброс шейпера
+# Сброс шейпера (включая ingress на wg0)
 tc qdisc del dev wg0 root 2>/dev/null || true
+tc qdisc del dev wg0 ingress 2>/dev/null || true
 tc qdisc del dev ifb0 root 2>/dev/null || true
 ip link delete ifb0 2>/dev/null || true
 
-# 3. NAT и MSS Clamping (без MASQUERADE на wg0 для сохранения реальных IP клиентов)
-iptables -t nat -A POSTROUTING -s $WG_SUBNET -o $REAL_IF -j MASQUERADE
+# 3. NAT, FORWARD и MSS Clamping
+iptables -t nat -A POSTROUTING -o $REAL_IF -j MASQUERADE
 iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-iptables -A FORWARD -i wg0 -j ACCEPT
-iptables -A FORWARD -o wg0 -j ACCEPT
+iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i wg0 -j ACCEPT
+iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o wg0 -j ACCEPT
+EOF
 
-# 4. IFB и шейпер
-modprobe ifb numifbs=1 2>/dev/null
-ip link delete ifb0 2>/dev/null || true
-ip link add name ifb0 type ifb 2>/dev/null || true
-ip link set dev ifb0 up 2>/dev/null
+    if [ "${NAT_MODE_CHOICE:-1}" != "2" ]; then
+        cat <<EOF >> "$UP_SCRIPT"
+iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
+iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
+EOF
+    fi
 
-tc qdisc add dev wg0 handle ffff: ingress 2>/dev/null
-tc filter add dev wg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 2>/dev/null
+    cat <<'EOF' >> "$UP_SCRIPT"
 
-# Классы скорости
-tc qdisc add dev wg0 root handle 1: htb default 10 2>/dev/null
-tc qdisc add dev ifb0 root handle 1: htb default 10 2>/dev/null
+# 4. IFB и шейпер (активируется только если заданы лимиты скорости)
+if grep -q "^tc class add dev wg0.*# Client:" "$0" 2>/dev/null; then
+    tc qdisc add dev wg0 root handle 1: htb default 10 2>/dev/null || true
+    tc class add dev wg0 parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null || true
+    tc class add dev wg0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 2>/dev/null || true
 
-tc class add dev wg0 parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null
-tc class add dev ifb0 parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null
-
-# Безлимит для всех по умолчанию
-tc class add dev wg0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 2>/dev/null
-tc class add dev ifb0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 2>/dev/null
+    if modprobe ifb numifbs=1 2>/dev/null && ip link add name ifb0 type ifb 2>/dev/null && ip link set dev ifb0 up 2>/dev/null; then
+        tc qdisc add dev ifb0 root handle 1: htb default 10 2>/dev/null || true
+        tc class add dev ifb0 parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null || true
+        tc class add dev ifb0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 2>/dev/null || true
+        tc qdisc add dev wg0 handle ffff: ingress 2>/dev/null || true
+        tc filter add dev wg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 2>/dev/null || true
+    fi
+fi
 
 EOF
 
@@ -955,9 +988,12 @@ EOF
                 ext_p="$raw_p"
                 int_p="$raw_p"
             fi
+            if ! [[ "$ext_p" =~ ^[0-9]+$ ]] || ! [[ "$int_p" =~ ^[0-9]+$ ]]; then
+                continue
+            fi
             ufw allow "$ext_p"
-            echo "iptables -t nat -D PREROUTING -i $REAL_IF -p tcp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p 2>/dev/null || true" >> "$UP_SCRIPT"
-            echo "iptables -t nat -D PREROUTING -i $REAL_IF -p udp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p 2>/dev/null || true" >> "$UP_SCRIPT"
+            echo "iptables -t nat -D PREROUTING -i $REAL_IF -p tcp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p 2>/dev/null || true # Port:$ext_p" >> "$UP_SCRIPT"
+            echo "iptables -t nat -D PREROUTING -i $REAL_IF -p udp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p 2>/dev/null || true # Port:$ext_p" >> "$UP_SCRIPT"
             echo "iptables -t nat -A PREROUTING -i $REAL_IF -p tcp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p # Port:$ext_p" >> "$UP_SCRIPT"
             echo "iptables -t nat -A PREROUTING -i $REAL_IF -p udp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p # Port:$ext_p" >> "$UP_SCRIPT"
         done
@@ -972,7 +1008,7 @@ Address = $SERVER_IP/24
 ListenPort = $WG_PORT
 PrivateKey = $SERVER_PRIV
 PostUp = $UP_SCRIPT
-PostDown = iptables -t nat -F; iptables -P FORWARD ACCEPT; ip link delete ifb0 2>/dev/null
+PostDown = iptables -t nat -F; iptables -P FORWARD ACCEPT; ip link delete ifb0 2>/dev/null || true
 EOF
 
     echo "Создаем клиента Router ($ROUTER_IP)..."
@@ -1058,7 +1094,7 @@ EOF
     systemctl daemon-reload
     systemctl restart ttyd
 
-    EXT_IP=$(curl -4 -s ifconfig.me)
+    EXT_IP=$(get_ext_ip)
 
     echo -e "\n${green}✅ СЕРТИФИКАТ ($TYPE) УСПЕШНО ПРИМЕНЕН!${plain}"
     echo "---------------------------------------------------"
@@ -1077,7 +1113,7 @@ EOF
 }
 
 setup_acme_ip() {
-    local IP=$(curl -4 -s ifconfig.me)
+    local IP=$(get_ext_ip)
     echo -e "${green}Получаем SSL для IP: $IP ...${plain}"
 
     if ! command -v socat >/dev/null 2>&1; then apt-get install -y socat >/dev/null; fi
@@ -1193,7 +1229,7 @@ manage_web_panel() {
         echo "------------------------------------------------"
 
         if systemctl is-active --quiet ttyd; then
-             EXT_IP=$(curl -4 -s ifconfig.me)
+             EXT_IP=$(get_ext_ip)
              if [ "$IS_LOCAL" -eq 1 ]; then
                  print_web_table "http://127.0.0.1:$CUR_PORT" "$CUR_USER" "$CUR_PASS" "LOCAL" "$CUR_PORT" "$EXT_IP"
              else
@@ -1392,49 +1428,48 @@ install_bot_logic() {
     if [ ! -f "$UP_SCRIPT" ]; then
         cat <<'EOF' > "$UP_SCRIPT"
 #!/bin/bash
-# 1. Ядро
+# 1. ЯДРО
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-DEV=$(ip -4 route show default | awk '/default/ {print $5}')
+DEV=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 
-# 2. NAT сброс
-iptables -t nat -F POSTROUTING
-iptables -t nat -F PREROUTING
-iptables -F FORWARD
+# 2. ОЧИСТКА ПРАВИЛ
+iptables -t nat -D POSTROUTING -o $DEV -j MASQUERADE 2>/dev/null || true
 iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
-# 3. NAT и MSS Clamping (без MASQUERADE на wg0 для сохранения реальных IP клиентов)
+tc qdisc del dev wg0 root >/dev/null 2>&1 || true
+tc qdisc del dev wg0 ingress >/dev/null 2>&1 || true
+tc qdisc del dev ifb0 root >/dev/null 2>&1 || true
+ip link delete ifb0 2>/dev/null || true
+
+# 3. NAT, FORWARD и MSS Clamping
 iptables -t nat -A POSTROUTING -o $DEV -j MASQUERADE
 iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i wg0 -j ACCEPT
+iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o wg0 -j ACCEPT
+iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
+iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
 
-# 4. Forwarding
-iptables -A FORWARD -i wg0 -j ACCEPT
-iptables -A FORWARD -o wg0 -j ACCEPT
-iptables -A FORWARD -i $DEV -o wg0 -j ACCEPT
-iptables -A FORWARD -i wg0 -o $DEV -j ACCEPT
+# 4. IFB и шейпер (активируется только при наличии лимитов)
+if grep -q "^tc class add dev wg0.*# Client:" "$0" 2>/dev/null; then
+    tc qdisc add dev wg0 root handle 1: htb default 10 >/dev/null 2>&1 || true
+    tc class add dev wg0 parent 1: classid 1:1 htb rate 1000mbit >/dev/null 2>&1 || true
+    tc class add dev wg0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 >/dev/null 2>&1 || true
 
-# 5. IFB
-modprobe ifb numifbs=1 >/dev/null 2>&1 || true
-ip link delete ifb0 2>/dev/null || true
-ip link add name ifb0 type ifb 2>/dev/null || true
-ip link set dev ifb0 up >/dev/null 2>&1 || true
+    if modprobe ifb numifbs=1 2>/dev/null && ip link add name ifb0 type ifb 2>/dev/null && ip link set dev ifb0 up 2>/dev/null; then
+        tc qdisc add dev ifb0 root handle 1: htb default 10 >/dev/null 2>&1 || true
+        tc class add dev ifb0 parent 1: classid 1:1 htb rate 1000mbit >/dev/null 2>&1 || true
+        tc class add dev ifb0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 >/dev/null 2>&1 || true
+        tc qdisc add dev wg0 handle ffff: ingress >/dev/null 2>&1 || true
+        tc filter add dev wg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 >/dev/null 2>&1 || true
+    fi
+fi
 
-tc qdisc del dev wg0 root >/dev/null 2>&1 || true
-tc qdisc del dev ifb0 root >/dev/null 2>&1 || true
-tc qdisc del dev wg0 ingress >/dev/null 2>&1 || true
-
-tc qdisc add dev wg0 root handle 1: htb default 1 >/dev/null 2>&1 || true
-tc class add dev wg0 parent 1: classid 1:1 htb rate 1000mbit >/dev/null 2>&1 || true
-
-tc qdisc add dev ifb0 root handle 1: htb default 1 >/dev/null 2>&1 || true
-tc class add dev ifb0 parent 1: classid 1:1 htb rate 1000mbit >/dev/null 2>&1 || true
-
-tc qdisc add dev wg0 handle ffff: ingress >/dev/null 2>&1 || true
-tc filter add dev wg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 >/dev/null 2>&1 || true
-
-# 6. GeoIP
+# 5. GeoIP
 if [ -s /etc/ipset/whitelist.conf ]; then
     ipset restore -! < /etc/ipset/whitelist.conf >/dev/null 2>&1 || true
-    iptables -I FORWARD -i $DEV -m state --state NEW -m set ! --match-set whitelist src -j DROP >/dev/null 2>&1 || true
+    iptables -D FORWARD -i $DEV -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null || true
+    iptables -I FORWARD 1 -i $DEV -m state --state NEW -m set ! --match-set whitelist src -j DROP >/dev/null 2>&1 || true
 fi
 
 exit 0
@@ -1448,7 +1483,7 @@ EOF
 COUNTRIES=$1
 UP_SCRIPT="/etc/wireguard/up.sh"
 IPSET_FILE="/etc/ipset/whitelist.conf"
-REAL_IF=$(ip -4 route show default | awk '/default/ {print $5}')
+REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 [ -z "$COUNTRIES" ] && echo "EMPTY" && exit 1
 iptables -D FORWARD -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null
 ipset destroy whitelist 2>/dev/null
@@ -1469,11 +1504,12 @@ echo "# GeoIP_Countries: $COUNTRIES" >> "$UP_SCRIPT"
 cat <<CMD >> "$UP_SCRIPT"
 if [ -s /etc/ipset/whitelist.conf ]; then
     ipset restore -! < /etc/ipset/whitelist.conf 2>/dev/null || true
-    iptables -I FORWARD -i $REAL_IF -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null || true
+    iptables -D FORWARD -i $REAL_IF -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null || true
+    iptables -I FORWARD 1 -i $REAL_IF -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null || true
 fi
 CMD
 echo "exit 0" >> "$UP_SCRIPT"
-iptables -I FORWARD -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP
+iptables -I FORWARD 1 -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP
 echo "DONE"
 EOF
     chmod +x /root/scripts/geoip_on.sh
@@ -1481,7 +1517,7 @@ EOF
     cat <<'EOF' > /root/scripts/geoip_off.sh
 #!/bin/bash
 UP_SCRIPT="/etc/wireguard/up.sh"
-REAL_IF=$(ip -4 route show default | awk '/default/ {print $5}')
+REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 iptables -D FORWARD -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null
 ipset destroy whitelist 2>/dev/null
 rm -f /etc/ipset/whitelist.conf
@@ -1507,8 +1543,10 @@ if grep -qE "^iptables.*-A POSTROUTING.*-o wg0 -j MASQUERADE" "$UP_SCRIPT"; then
     echo "REAL_ON"
 else
     sed -i '/^exit 0/d' "$UP_SCRIPT"
+    echo "iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true" >> "$UP_SCRIPT"
     echo "iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE" >> "$UP_SCRIPT"
     echo "exit 0" >> "$UP_SCRIPT"
+    iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
     iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
     echo "REAL_OFF"
 fi
@@ -1636,8 +1674,8 @@ WG_CONF="/etc/wireguard/wg0.conf"
 SSH_CONF="/etc/ssh/sshd_config"
 UP_SCRIPT="/etc/wireguard/up.sh"
 
-EXT_IP=$(curl -4 -s ifconfig.me)
-GW_IP=$(ip -4 route show default | awk '/default/ {print $3}')
+EXT_IP=$(curl -4 -fsS --connect-timeout 3 https://api.ipify.org 2>/dev/null || curl -4 -fsS --connect-timeout 3 https://ifconfig.me 2>/dev/null)
+GW_IP=$(ip -4 route show default | awk '/default/ {print $3; exit}')
 VPN_NET=$(grep "^Address" "$WG_CONF" 2>/dev/null | awk '{print $3}' | head -1)
 WG_PORT=$(grep "ListenPort" "$WG_CONF" 2>/dev/null | awk '{print $3}')
 SSH_PORT=$(grep "^Port " "$SSH_CONF" 2>/dev/null | awk '{print $2}'); [ -z "$SSH_PORT" ] && SSH_PORT="22"
@@ -1653,7 +1691,7 @@ if grep -qE "^iptables.*-A POSTROUTING.*-o wg0 -j MASQUERADE" "$UP_SCRIPT" 2>/de
 if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]; then BBR="⚡ ON"; else BBR="OFF"; fi
 if grep -q "clamp-mss-to-pmtu" "$UP_SCRIPT" 2>/dev/null; then MSS="✅ ON"; else MSS="OFF"; fi
 
-PORTS_INFO=$(grep "DNAT" "$UP_SCRIPT" 2>/dev/null | grep "dport" | while read -r line; do
+PORTS_INFO=$(grep "\-A PREROUTING.*DNAT" "$UP_SCRIPT" 2>/dev/null | grep "dport" | while read -r line; do
     if [[ "$line" =~ --dport\ ([0-9]+).*--to-destination\ ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+) ]]; then
         ep="${BASH_REMATCH[1]}"; ip="${BASH_REMATCH[2]}"; ip_p="${BASH_REMATCH[3]}"
         c_name=$(grep -B 5 "$ip/32" "$WG_CONF" | grep "# Client:" | awk '{print $3}')
@@ -1706,11 +1744,11 @@ fi
 ID=$(echo "$IP" | cut -d. -f4)
 
 cat <<RULES >> "$UP_SCRIPT"
-tc class add dev wg0 parent 1:1 classid 1:$ID htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 # Client:$NAME
-tc filter add dev wg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID # Client:$NAME
+tc class add dev wg0 parent 1:1 classid 1:$ID htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
+tc filter add dev wg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID 2>/dev/null || true # Client:$NAME
 
-tc class add dev ifb0 parent 1:1 classid 1:$ID htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 # Client:$NAME
-tc filter add dev ifb0 protocol ip parent 1:0 prio 1 u32 match ip src $IP flowid 1:$ID # Client:$NAME
+tc class add dev ifb0 parent 1:1 classid 1:$ID htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
+tc filter add dev ifb0 protocol ip parent 1:0 prio 1 u32 match ip src $IP flowid 1:$ID 2>/dev/null || true # Client:$NAME
 RULES
 
 echo "exit 0" >> "$UP_SCRIPT"
@@ -1724,7 +1762,7 @@ EOF
 #!/bin/bash
 CLIENT_NAME=$1; RAW_PORT=$2
 UP_SCRIPT="/etc/wireguard/up.sh"; WG_CONF="/etc/wireguard/wg0.conf"
-REAL_IF=$(ip -4 route show default | awk '/default/ {print $5}')
+REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 TARGET_IP=$(grep -A 3 "^# Client: ${CLIENT_NAME}$" "$WG_CONF" | grep AllowedIPs | awk '{print $3}' | cut -d/ -f1 | tr -d ',')
 [ -z "$TARGET_IP" ] && echo "ERROR" && exit 1
 
@@ -1737,12 +1775,14 @@ else
 fi
 
 if ! [[ "$EXT_PORT" =~ ^[0-9]+$ ]] || ! [[ "$INT_PORT" =~ ^[0-9]+$ ]]; then echo "ERROR"; exit 1; fi
-if grep -q "dport $EXT_PORT " "$UP_SCRIPT"; then echo "BUSY"; exit 1; fi
+if grep -q "\-A PREROUTING.*--dport $EXT_PORT " "$UP_SCRIPT"; then echo "BUSY"; exit 1; fi
 
 ufw allow "$EXT_PORT" >/dev/null 2>&1
 ufw route allow in on "$REAL_IF" out on wg0 to "$TARGET_IP" port "$INT_PORT" >/dev/null 2>&1
 
 sed -i '/^exit 0/d' "$UP_SCRIPT"
+echo "iptables -t nat -D PREROUTING -i $REAL_IF -p tcp --dport $EXT_PORT -j DNAT --to-destination $TARGET_IP:$INT_PORT 2>/dev/null || true # Port:$EXT_PORT" >> "$UP_SCRIPT"
+echo "iptables -t nat -D PREROUTING -i $REAL_IF -p udp --dport $EXT_PORT -j DNAT --to-destination $TARGET_IP:$INT_PORT 2>/dev/null || true # Port:$EXT_PORT" >> "$UP_SCRIPT"
 echo "iptables -t nat -A PREROUTING -i $REAL_IF -p tcp --dport $EXT_PORT -j DNAT --to-destination $TARGET_IP:$INT_PORT # Port:$EXT_PORT" >> "$UP_SCRIPT"
 echo "iptables -t nat -A PREROUTING -i $REAL_IF -p udp --dport $EXT_PORT -j DNAT --to-destination $TARGET_IP:$INT_PORT # Port:$EXT_PORT" >> "$UP_SCRIPT"
 echo "exit 0" >> "$UP_SCRIPT"
@@ -1756,9 +1796,10 @@ EOF
     cat <<'EOF' > /root/scripts/del_port.sh
 #!/bin/bash
 PORT=$1; UP_SCRIPT="/etc/wireguard/up.sh"
-if grep -q "dport $PORT " "$UP_SCRIPT"; then
+if grep -qE "(--dport $PORT |# Port:${PORT}(\b|$))" "$UP_SCRIPT"; then
+    sed -i "/# Port:${PORT}\b/d" "$UP_SCRIPT"
     sed -i "/--dport $PORT /d" "$UP_SCRIPT"
-    sed -i "/PORT_$PORT/d" "$UP_SCRIPT"
+    sed -i "/PORT_${PORT}\b/d" "$UP_SCRIPT"
     ufw delete allow "$PORT" >/dev/null 2>&1
     systemctl restart wg-quick@wg0
     echo "SUCCESS"
@@ -1776,7 +1817,8 @@ LAST_OCT=$(grep "AllowedIPs" "$WG_CONF" | grep -oP "$WG_BASE\.\d+" | cut -d. -f4
 NEW_IP="$WG_BASE.$(( ${LAST_OCT:-2} + 1 ))"
 PRIV=$(wg genkey); PUB=$(echo "$PRIV" | wg pubkey)
 SRV_PUB=$(grep "PrivateKey" "$WG_CONF" | awk '{print $3}' | wg pubkey)
-EXT_IP=$(curl -4 -s --connect-timeout 3 eth0.me); PORT=$(grep "ListenPort" "$WG_CONF" | awk '{print $3}')
+EXT_IP=$(curl -4 -fsS --connect-timeout 3 https://api.ipify.org 2>/dev/null || curl -4 -fsS --connect-timeout 3 https://ifconfig.me 2>/dev/null || curl -4 -fsS --connect-timeout 3 http://eth0.me 2>/dev/null)
+PORT=$(grep "ListenPort" "$WG_CONF" | awk '{print $3}')
 DETECTED_DNS=$(grep "DNS =" "$CLIENT_DIR/Router.conf" 2>/dev/null | awk '{print $3}')
 DNS_SRV=${DETECTED_DNS:-8.8.8.8}
 echo -e "\n# Client: $NAME\n[Peer]\nPublicKey = $PUB\nAllowedIPs = $NEW_IP/32" >> "$WG_CONF"
@@ -2407,7 +2449,7 @@ show_tech_menu() {
 
 while true; do
     clear; show_infra
-    echo "=== 🛡️ VPS MANAGER v3.3 ==="
+    echo "=== 🛡️ VPS MANAGER v3.4 ==="
     echo -e "1) 🛠 ПОЛНАЯ УСТАНОВКА"
     echo -e "2) 🔐 ЦЕНТР БЕЗОПАСНОСТИ"
     echo -e "3) 🔌 ДОБАВИТЬ ПОРТ"
@@ -2426,6 +2468,7 @@ while true; do
         1) full_setup ;;
         2) manage_security ;;
         3)
+            REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
             echo -e "\n\e[1;34m=== 🔌 ПРОБРОС ПОРТОВ (СПИСКОМ) ===\e[0m"
             echo -e "Формат: \e[1;33m443\e[0m (1-в-1) или \e[1;33m8443:443\e[0m (Внешний:Внутренний)"
             read -p "Введите порты (через пробел или запятую): " RAW_PORTS
@@ -2462,8 +2505,9 @@ while true; do
                 echo -e "\e[1;31m❌ Ошибка: Клиент '$T_NAME' не найден!\e[0m"; read -p "Enter..." temp; continue
             fi
 
-            echo "🛡 Защита: 1)Стандарт 2)Строго 3)Выкл"; read -p "Выбор [1]: " P_PROT
-            case $P_PROT in 2) H=10; S=86400 ;; 3) H=0; S=0 ;; *) H=5; S=60 ;; esac
+            echo "🛡 Защита: 1)Стандарт (30/мин) 2)Строго (10/10мин) 3)Выкл (рекомендуется для 80/443)"
+            read -p "Выбор [3]: " P_PROT
+            case ${P_PROT:-3} in 1) H=30; S=60 ;; 2) H=10; S=600 ;; *) H=0; S=0 ;; esac
 
             for RAW_P in $CLEAN_PORTS; do
                 if [[ "$RAW_P" == *:* ]]; then
@@ -2480,19 +2524,22 @@ while true; do
 
                 echo -e "⚙️ Обработка порта \e[1;33m$EXT_P -> $TARGET_IP:$INT_P\e[0m..."
 
-                if grep -q "dport $EXT_P " "$UP_SCRIPT"; then
-                    sed -i "/--dport $EXT_P /d" "$UP_SCRIPT"
-                    sed -i "/name PORT_$EXT_P/d" "$UP_SCRIPT"
-                fi
+                sed -i "/# Port:${EXT_P}\b/d" "$UP_SCRIPT"
+                sed -i "/--dport $EXT_P /d" "$UP_SCRIPT"
+                sed -i "/name PORT_${EXT_P}\b/d" "$UP_SCRIPT"
 
                 ufw allow "$EXT_P" >/dev/null 2>&1
                 sed -i '/^exit 0/d' "$UP_SCRIPT"
 
                 if [ "$H" -ne 0 ]; then
-                    echo "iptables -I FORWARD -i $REAL_IF -p tcp --dport $EXT_P -m state --state NEW -m recent --set --name PORT_$EXT_P" >> "$UP_SCRIPT"
-                    echo "iptables -I FORWARD -i $REAL_IF -p tcp --dport $EXT_P -m state --state NEW -m recent --update --seconds $S --hitcount $H --name PORT_$EXT_P -j DROP" >> "$UP_SCRIPT"
+                    echo "iptables -D FORWARD -i $REAL_IF -p tcp --dport $INT_P -d $TARGET_IP -m state --state NEW -m recent --set --name PORT_$EXT_P 2>/dev/null || true # Port:$EXT_P" >> "$UP_SCRIPT"
+                    echo "iptables -D FORWARD -i $REAL_IF -p tcp --dport $INT_P -d $TARGET_IP -m state --state NEW -m recent --update --seconds $S --hitcount $H --name PORT_$EXT_P -j DROP 2>/dev/null || true # Port:$EXT_P" >> "$UP_SCRIPT"
+                    echo "iptables -I FORWARD 1 -i $REAL_IF -p tcp --dport $INT_P -d $TARGET_IP -m state --state NEW -m recent --set --name PORT_$EXT_P # Port:$EXT_P" >> "$UP_SCRIPT"
+                    echo "iptables -I FORWARD 1 -i $REAL_IF -p tcp --dport $INT_P -d $TARGET_IP -m state --state NEW -m recent --update --seconds $S --hitcount $H --name PORT_$EXT_P -j DROP # Port:$EXT_P" >> "$UP_SCRIPT"
                 fi
 
+                echo "iptables -t nat -D PREROUTING -i $REAL_IF -p tcp --dport $EXT_P -j DNAT --to-destination $TARGET_IP:$INT_P 2>/dev/null || true # Port:$EXT_P to $T_NAME" >> "$UP_SCRIPT"
+                echo "iptables -t nat -D PREROUTING -i $REAL_IF -p udp --dport $EXT_P -j DNAT --to-destination $TARGET_IP:$INT_P 2>/dev/null || true # Port:$EXT_P to $T_NAME" >> "$UP_SCRIPT"
                 echo "iptables -t nat -A PREROUTING -i $REAL_IF -p tcp --dport $EXT_P -j DNAT --to-destination $TARGET_IP:$INT_P # Port:$EXT_P to $T_NAME" >> "$UP_SCRIPT"
                 echo "iptables -t nat -A PREROUTING -i $REAL_IF -p udp --dport $EXT_P -j DNAT --to-destination $TARGET_IP:$INT_P # Port:$EXT_P to $T_NAME" >> "$UP_SCRIPT"
                 echo "exit 0" >> "$UP_SCRIPT"
@@ -2504,21 +2551,22 @@ while true; do
         4)
             echo -e "\n\e[1;34m=== ❌ УДАЛЕНИЕ ПРОБРОСА ПОРТА ===\e[0m"
 
-            if [ ! -f "$UP_SCRIPT" ] || ! grep -q "DNAT" "$UP_SCRIPT"; then
+            if [ ! -f "$UP_SCRIPT" ] || ! grep -q "\-A PREROUTING.*DNAT" "$UP_SCRIPT"; then
                 echo -e "\e[1;30mСписок проброшенных портов пуст.\e[0m"
                 read -p "Enter..." temp; continue
             fi
 
             echo "Текущие правила:"
-            grep "DNAT" "$UP_SCRIPT" | awk -F'--dport ' '{print $2}' | awk '{print "ID: " NR " | Внешний порт: " $1}'
+            grep "\-A PREROUTING.*DNAT" "$UP_SCRIPT" | awk -F'--dport ' '{print $2}' | awk '{print $1}' | sort -nu | awk '{print "ID: " NR " | Внешний порт: " $1}'
 
             read -p "Введите ВНЕШНИЙ НОМЕР ПОРТА для удаления: " D_PORT
             [ -z "$D_PORT" ] && continue
 
-            if grep -q "dport $D_PORT " "$UP_SCRIPT"; then
+            if grep -qE "(--dport $D_PORT |# Port:${D_PORT}(\b|$))" "$UP_SCRIPT"; then
                 echo -e "♻️ Удаляю правила для порта $D_PORT..."
+                sed -i "/# Port:${D_PORT}\b/d" "$UP_SCRIPT"
                 sed -i "/--dport $D_PORT /d" "$UP_SCRIPT"
-                sed -i "/PORT_$D_PORT/d" "$UP_SCRIPT"
+                sed -i "/PORT_${D_PORT}\b/d" "$UP_SCRIPT"
                 ufw delete allow "$D_PORT" >/dev/null 2>&1
 
                 echo -e "✅ Порт $D_PORT успешно удален из системы."
@@ -2591,14 +2639,15 @@ while true; do
 
                 PORTS_REMOVED=0
                 if [ -f "$UP_SCRIPT" ]; then
-                    PORTS_TO_CLOSE=$(grep "to-destination $DEL_IP" "$UP_SCRIPT" | grep -oP '(?<=dport )\d+' | sort -u)
+                    PORTS_TO_CLOSE=$(grep "\-A PREROUTING.*to-destination $DEL_IP" "$UP_SCRIPT" | grep -oP '(?<=dport )\d+' | sort -u)
 
                     for port in $PORTS_TO_CLOSE; do
                         echo "   -> Закрываю порт $port в UFW..."
                         ufw delete allow "$port" >/dev/null 2>&1
                         ufw delete allow "$port/tcp" >/dev/null 2>&1
                         ufw delete allow "$port/udp" >/dev/null 2>&1
-                        sed -i "/PORT_$port/d" "$UP_SCRIPT"
+                        sed -i "/PORT_${port}\b/d" "$UP_SCRIPT"
+                        sed -i "/# Port:${port}\b/d" "$UP_SCRIPT"
                         PORTS_REMOVED=1
                     done
 
@@ -2686,5 +2735,6 @@ while true; do
         0) exit 0 ;;
     esac
 done
+
 
 
