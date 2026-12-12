@@ -15,15 +15,16 @@ fi
 
 REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 SSH_CONF="/etc/ssh/sshd_config"
-WG_CONF="/etc/wireguard/wg0.conf"
-UP_SCRIPT="/etc/wireguard/up.sh"
-CLIENT_DIR="/root/wg_clients"
-SSH_KEY_DIR="/etc/wireguard/ssh_key"
+AWG_DIR="/etc/amnezia/amneziawg"
+AWG_CONF="$AWG_DIR/awg0.conf"
+UP_SCRIPT="$AWG_DIR/up.sh"
+CLIENT_DIR="/root/awg_clients"
+SSH_KEY_DIR="$AWG_DIR/ssh_key"
 REPO_URL="https://raw.githubusercontent.com/LocaLhost-hub/VPS-MANAGER/main/bench.sh"
 SSH_NOTIFY_SCRIPT="/usr/local/bin/vps_ssh_notify.sh"
 
 SSH_PORT=$(grep "^Port " "$SSH_CONF" 2>/dev/null | awk '{print $2}'); SSH_PORT=${SSH_PORT:-10022}
-WG_PORT=$(grep "ListenPort" "$WG_CONF" 2>/dev/null | awk '{print $3}'); WG_PORT=${WG_PORT:-51820}
+AWG_PORT=$(grep "^ListenPort" "$AWG_CONF" 2>/dev/null | awk '{print $3}'); AWG_PORT=${AWG_PORT:-45192}
 
 [ "$EUID" -ne 0 ] && echo "Запустите через sudo!" && exit 1
 
@@ -38,6 +39,41 @@ get_ext_ip() {
     done
     ip=$(ip -4 addr show "$REAL_IF" 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -1)
     echo "$ip"
+}
+
+get_awg_param() {
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$AWG_CONF" 2>/dev/null | head -1 | awk -F'=' '{print $2}' | xargs
+}
+
+gen_awg_params() {
+    AWG_JC=$(( RANDOM % 4 + 3 ))
+    AWG_JMIN=$(( RANDOM % 11 + 40 ))
+    AWG_JMAX=$(( RANDOM % 31 + 70 ))
+    AWG_S1=$(( RANDOM % 36 + 15 ))
+    AWG_S2=$(( RANDOM % 36 + 15 ))
+    local h vals=() dup v
+    while [ "${#vals[@]}" -lt 4 ]; do
+        h=$(( ((RANDOM << 15) | RANDOM) % 1900000000 + 100000000 ))
+        dup=0
+        for v in "${vals[@]}"; do [ "$v" -eq "$h" ] && dup=1; done
+        [ "$dup" -eq 0 ] && vals+=("$h")
+    done
+    AWG_H1=${vals[0]}
+    AWG_H2=${vals[1]}
+    AWG_H3=${vals[2]}
+    AWG_H4=${vals[3]}
+}
+
+# Точечное удаление живых правил порта без сброса таблиц Docker/сторонних сервисов
+cleanup_live_port_rules() {
+    local port=$1
+    local r
+    iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "--dport ${port}\b" | while read -r r; do
+        eval "iptables -t nat ${r/-A/-D}" 2>/dev/null || true
+    done
+    iptables -S FORWARD 2>/dev/null | grep -E -- "--name PORT_${port}\b" | while read -r r; do
+        eval "iptables ${r/-A/-D}" 2>/dev/null || true
+    done
 }
 
 # --- ОБРАБОТЧИК АВТООБНОВЛЕНИЯ GEOIP (ДЛЯ CRON) ---
@@ -86,8 +122,8 @@ if [ "$1" == "backup_tg" ]; then
     mkdir -p "$BACKUP_DIR"
     ARCHIVE="$BACKUP_DIR/vps_backup_$(date '+%Y-%m-%d_%H-%M-%S').tar.gz"
     PATHS=()
-    [ -d /etc/wireguard ] && PATHS+=("/etc/wireguard")
-    [ -d /root/wg_clients ] && PATHS+=("/root/wg_clients")
+    [ -d "$AWG_DIR" ] && PATHS+=("$AWG_DIR")
+    [ -d "$CLIENT_DIR" ] && PATHS+=("$CLIENT_DIR")
     [ -d /etc/ipset ] && PATHS+=("/etc/ipset")
     [ -f /root/.tg_config ] && PATHS+=("/root/.tg_config")
 
@@ -99,7 +135,7 @@ if [ "$1" == "backup_tg" ]; then
                 HOST_IP=$(get_ext_ip)
                 HOST_IP=${HOST_IP:-$(hostname)}
                 curl -s -F document=@"$ARCHIVE" \
-                     -F caption="💾 Автобэкап VPS ($HOST_IP) — $(date '+%Y-%m-%d %H:%M')" \
+                     -F caption="💾 Автобэкап VPS AWG ($HOST_IP) — $(date '+%Y-%m-%d %H:%M')" \
                      "https://api.telegram.org/bot${TOKEN}/sendDocument?chat_id=${ADMIN_ID}" >/dev/null 2>&1
             fi
         fi
@@ -110,12 +146,12 @@ fi
 
 CACHED_IP=$(get_ext_ip)
 
-# Применение изменений пиров WireGuard без разрыва текущих соединений
-reload_wg_peers() {
-    if ip link show wg0 >/dev/null 2>&1; then
-        wg syncconf wg0 <(wg-quick strip wg0)
+# Применение изменений пиров AmneziaWG без разрыва текущих соединений
+reload_awg_peers() {
+    if ip link show awg0 >/dev/null 2>&1; then
+        awg syncconf awg0 <(awg-quick strip awg0)
     else
-        systemctl restart wg-quick@wg0
+        systemctl restart awg-quick@awg0
     fi
 }
 
@@ -135,14 +171,27 @@ format_bytes() {
 
 generate_peer_config() {
     local NAME=$1; local IP=$2; local DNS_SRV=$3; local PUB_K=$4; local IS_ROUTER=$5
-    local CP=$(wg genkey); local CB=$(echo "$CP" | wg pubkey)
+    local CP=$(awg genkey); local CB=$(echo "$CP" | awg pubkey)
     [ -z "$CACHED_IP" ] && CACHED_IP=$(get_ext_ip)
-    [ -n "$(tail -c 1 "$WG_CONF" 2>/dev/null)" ] && echo "" >> "$WG_CONF"
+    local CUR_PORT=$(grep "^ListenPort" "$AWG_CONF" 2>/dev/null | awk '{print $3}')
+    CUR_PORT=${CUR_PORT:-$AWG_PORT}
 
-    echo "# Client: $NAME" >> "$WG_CONF"
-    echo "[Peer]" >> "$WG_CONF"
-    echo "PublicKey = $CB" >> "$WG_CONF"
-    echo "AllowedIPs = $IP/32" >> "$WG_CONF"
+    local JC=$(get_awg_param Jc); JC=${JC:-4}
+    local JMIN=$(get_awg_param Jmin); JMIN=${JMIN:-40}
+    local JMAX=$(get_awg_param Jmax); JMAX=${JMAX:-70}
+    local S1=$(get_awg_param S1); S1=${S1:-38}
+    local S2=$(get_awg_param S2); S2=${S2:-64}
+    local H1=$(get_awg_param H1); H1=${H1:-1024839101}
+    local H2=$(get_awg_param H2); H2=${H2:-1759218403}
+    local H3=$(get_awg_param H3); H3=${H3:-1482910485}
+    local H4=$(get_awg_param H4); H4=${H4:-1928374651}
+
+    [ -n "$(tail -c 1 "$AWG_CONF" 2>/dev/null)" ] && echo "" >> "$AWG_CONF"
+
+    echo "# Client: $NAME" >> "$AWG_CONF"
+    echo "[Peer]" >> "$AWG_CONF"
+    echo "PublicKey = $CB" >> "$AWG_CONF"
+    echo "AllowedIPs = $IP/32" >> "$AWG_CONF"
 
     mkdir -p "$CLIENT_DIR"
     cat <<EOF > "$CLIENT_DIR/$NAME.conf"
@@ -150,9 +199,18 @@ generate_peer_config() {
 PrivateKey = $CP
 Address = $IP/24
 DNS = $DNS_SRV
+Jc = $JC
+Jmin = $JMIN
+Jmax = $JMAX
+S1 = $S1
+S2 = $S2
+H1 = $H1
+H2 = $H2
+H3 = $H3
+H4 = $H4
 [Peer]
 PublicKey = $PUB_K
-Endpoint = $CACHED_IP:$WG_PORT
+Endpoint = $CACHED_IP:$CUR_PORT
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 EOF
@@ -167,15 +225,15 @@ show_infra() {
     echo "    \ \/ / |  ___/ \___ \  | |\/| | / /\ \ | . \` | / /\ \| | |_ |  __| |  _  / "
     echo "     \  /  | |     ____) | | |  | |/ ____ \| |\  |/ ____ \ |__| | |____| | \ \ "
     echo "      \/   |_|    |_____/  |_|  |_/_/    \_\_| \_/_/    \_\_____|______|_|  \_\\"
-    echo -e "                          \e[1;34m🔥 СИСТЕМА УПРАВЛЕНИЯ VPS v3.4 🔥\e[0m"
+    echo -e "                    \e[1;34m🔥 СИСТЕМА УПРАВЛЕНИЯ VPS v4.0 (AmneziaWG) 🔥\e[0m"
 
     GW_IP=$(ip -4 route show default | awk '/default/ {print $3; exit}')
-    VPN_NET=$(grep "^Address" "$WG_CONF" 2>/dev/null | awk '{print $3}' | head -1)
+    VPN_NET=$(grep "^Address" "$AWG_CONF" 2>/dev/null | awk '{print $3}' | head -1)
 
     CURRENT_SSH_PORT=$(grep "^Port " "$SSH_CONF" 2>/dev/null | awk '{print $2}')
     CURRENT_SSH_PORT=${CURRENT_SSH_PORT:-22}
-    CURRENT_WG_PORT=$(grep "ListenPort" "$WG_CONF" 2>/dev/null | awk '{print $3}')
-    CURRENT_WG_PORT=${CURRENT_WG_PORT:-51820}
+    CURRENT_AWG_PORT=$(grep "^ListenPort" "$AWG_CONF" 2>/dev/null | awk '{print $3}')
+    CURRENT_AWG_PORT=${CURRENT_AWG_PORT:-45192}
 
     LOAD_AVG=$(awk '{print $1}' /proc/loadavg 2>/dev/null)
     RAM_INFO=$(free -m 2>/dev/null | awk '/Mem:/ {printf "%d/%dMB", $3, $2}')
@@ -196,7 +254,7 @@ show_infra() {
         GEO_STATUS="\e[1;30mOFF (Выкл)\e[0m"
     fi
 
-    if grep -qE "^iptables.*-A POSTROUTING.*-o wg0 -j MASQUERADE" "$UP_SCRIPT" 2>/dev/null; then
+    if grep -qE "^iptables.*-A POSTROUTING.*-o awg0 -j MASQUERADE" "$UP_SCRIPT" 2>/dev/null; then
         REALIP_STATUS="\e[1;31mOFF (NAT)\e[0m"
     else
         REALIP_STATUS="\e[1;32mON (Real)\e[0m"
@@ -224,7 +282,7 @@ show_infra() {
 
     echo -e "\n\e[1;34m=== 📊 СВОДКА СЕРВЕРА ===\e[0m"
     printf " 📡 %-25s %-25s\n" "WAN: ${CACHED_IP:-...}" "GATEWAY: ${GW_IP:-ND}"
-    printf " 🕸️ %-25s %-25s\n" "VPN: ${VPN_NET:-ND}"   "WG PORT: $CURRENT_WG_PORT"
+    printf " 🕸️ %-25s %-25s\n" "AWG: ${VPN_NET:-ND}"   "AWG PORT: $CURRENT_AWG_PORT"
     printf " 🖥️ WEB: %-34b 🌍 GEOIP: %-20b ⚡ BBR: %-12b 📏 MSS: %b\n" "$WEB_STATUS" "$GEO_STATUS" "$BBR_STATUS" "$MSS_STATUS"
     printf " 🛡️ SSH: %-34b PORT: %-10s 🌐 IP: %b\n" "$SSH_TXT" "$CURRENT_SSH_PORT" "$REALIP_STATUS"
     printf " 💻 CPU: %-12s 🧠 RAM: %-16s 💾 DISK: %s\n" "${LOAD_AVG:-0}" "${RAM_INFO:-ND}" "${DISK_INFO:-ND}"
@@ -254,11 +312,11 @@ show_infra() {
         done < "$UP_SCRIPT"
     fi
 
-    # Сбор статусов онлайн и трафика из wg show wg0 dump
+    # Сбор статусов онлайн и трафика из awg show awg0 dump
     declare -A map_online
     declare -A map_traffic
     NOW_TS=$(date +%s)
-    if ip link show wg0 >/dev/null 2>&1; then
+    if ip link show awg0 >/dev/null 2>&1; then
         while IFS=$'\t' read -r pub psk ep aips hs rx tx ka; do
             [ -z "$aips" ] && continue
             p_ip=$(echo "$aips" | cut -d',' -f1 | cut -d'/' -f1)
@@ -269,14 +327,14 @@ show_infra() {
             fi
             total_b=$(( ${rx:-0} + ${tx:-0} ))
             map_traffic[$p_ip]=$(format_bytes "$total_b")
-        done < <(wg show wg0 dump 2>/dev/null | tail -n +2)
+        done < <(awg show awg0 dump 2>/dev/null | tail -n +2)
     fi
 
-    echo -e "\n\e[1;34m=== 👥 СПИСОК КЛИЕНТОВ ===\e[0m"
+    echo -e "\n\e[1;34m=== 👥 СПИСОК КЛИЕНТОВ (AmneziaWG) ===\e[0m"
     printf "\e[1;33m %-2s %-13s  %-15s  %-20s  %-10s  %-8s\e[0m\n" "ST" "CLIENT" "IP" "PORTS" "LIMIT" "TRAFFIC"
     echo " -----------------------------------------------------------------------------"
 
-    if [ -f "$WG_CONF" ]; then
+    if [ -f "$AWG_CONF" ]; then
         current_name=""
         while read -r line; do
             if [[ "$line" =~ ^#\ Client:\ (.*) ]]; then
@@ -305,7 +363,7 @@ show_infra() {
                     current_name=""
                 fi
             fi
-        done < "$WG_CONF"
+        done < "$AWG_CONF"
     fi
     echo " -----------------------------------------------------------------------------"
     echo ""
@@ -320,7 +378,7 @@ manage_security() {
         [ -z "$LAST_UP" ] && LAST_UP="Никогда"
         CRON_ST=$(crontab -l 2>/dev/null | grep -q "update_geoip" && echo -e "\e[1;32mВКЛ\e[0m" || echo -e "\e[1;31mВЫКЛ\e[0m")
 
-        if grep -qE "^iptables.*-A POSTROUTING.*-o wg0 -j MASQUERADE" "$UP_SCRIPT" 2>/dev/null; then
+        if grep -qE "^iptables.*-A POSTROUTING.*-o awg0 -j MASQUERADE" "$UP_SCRIPT" 2>/dev/null; then
             REAL_IP_ST="\e[1;31mВЫКЛ (NAT)\e[0m"
         else
             REAL_IP_ST="\e[1;32mВКЛ\e[0m"
@@ -341,7 +399,7 @@ manage_security() {
         echo -e "=== 🔐 ЦЕНТР БЕЗОПАСНОСТИ ==="
         echo "1) 🔑 Переключить SSH пароль (Вкл/Выкл)"
         echo "2) 🚀 Изменить SSH порт"
-        echo "3) 🛰 Изменить WireGuard порт"
+        echo "3) 🛰 Изменить AmneziaWG порт"
         echo "4) 🌍 Настроить GeoIP (Белый список стран)"
         echo "5) 🛡 ОТКЛЮЧИТЬ Anti-DDoS"
         echo "6) 🔓 ОТКЛЮЧИТЬ GeoIP фильтрацию"
@@ -362,7 +420,8 @@ manage_security() {
                systemctl restart ssh ;;
             2) read -p "Новый SSH порт: " NEW_SSH
                if [[ "$NEW_SSH" =~ ^[0-9]+$ ]]; then
-                   ufw delete allow "$SSH_PORT/tcp" && ufw allow "$NEW_SSH/tcp"
+                   ufw delete allow "$SSH_PORT/tcp" >/dev/null 2>&1 || true
+                   ufw allow "$NEW_SSH/tcp" >/dev/null 2>&1 || true
                    sed -i "s/^Port .*/Port $NEW_SSH/" "$SSH_CONF"
                    SSH_PORT=$NEW_SSH
                    systemctl restart ssh
@@ -378,12 +437,23 @@ EOF
                    systemctl restart fail2ban
                    echo "✅ Порт изменен, защита обновлена."
                fi ;;
-            3) read -p "Новый WG порт: " NEW_WG
-               if [[ "$NEW_WG" =~ ^[0-9]+$ ]]; then
-                   ufw delete allow "$WG_PORT/udp" && ufw allow "$NEW_WG/udp"
-                   sed -i "s/ListenPort = .*/ListenPort = $NEW_WG/" "$WG_CONF"
-                   sed -i "s/Endpoint = \(.*\):.*/Endpoint = \1:$NEW_WG/" "$CLIENT_DIR"/*.conf 2>/dev/null
-                   WG_PORT=$NEW_WG; systemctl restart wg-quick@wg0
+            3) read -p "Новый AmneziaWG порт: " NEW_AWG
+               if [[ "$NEW_AWG" =~ ^[0-9]+$ ]]; then
+                   OLD_AWG=$(grep "^ListenPort" "$AWG_CONF" 2>/dev/null | awk '{print $3}')
+                   OLD_AWG=${OLD_AWG:-$AWG_PORT}
+                   ufw delete allow "$OLD_AWG/udp" >/dev/null 2>&1 || true
+                   ufw allow "$NEW_AWG/udp" >/dev/null 2>&1 || true
+                   iptables -D INPUT -p udp --dport "$OLD_AWG" -j ACCEPT 2>/dev/null || true
+                   iptables -C INPUT -p udp --dport "$NEW_AWG" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport "$NEW_AWG" -j ACCEPT
+                   if [ -f "$UP_SCRIPT" ]; then
+                       sed -i "/--dport ${OLD_AWG} -j ACCEPT/d" "$UP_SCRIPT"
+                       sed -i "/^exit 0/i iptables -C INPUT -p udp --dport $NEW_AWG -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport $NEW_AWG -j ACCEPT" "$UP_SCRIPT"
+                   fi
+                   sed -i "s/^ListenPort = .*/ListenPort = $NEW_AWG/" "$AWG_CONF"
+                   sed -i "s/Endpoint = \(.*\):.*/Endpoint = \1:$NEW_AWG/" "$CLIENT_DIR"/*.conf 2>/dev/null
+                   AWG_PORT=$NEW_AWG
+                   systemctl restart awg-quick@awg0
+                   echo "✅ Порт AmneziaWG изменен на $NEW_AWG (конфиги в $CLIENT_DIR обновлены)."
                fi ;;
             4)
                IPSET_CONF="/etc/ipset/whitelist.conf"
@@ -426,8 +496,9 @@ EOF
                ;;
             5)
                sed -i '/-m recent/d' "$UP_SCRIPT"
-               iptables -F FORWARD
-               bash "$UP_SCRIPT"
+               iptables -S FORWARD 2>/dev/null | grep -- "-m recent" | while read -r r; do
+                   eval "iptables ${r/-A/-D}" 2>/dev/null || true
+               done
                rm -f /proc/net/xt_recent/* 2>/dev/null
                echo "✅ Защита портов ПОЛНОСТЬЮ снята." ;;
             6)
@@ -541,20 +612,20 @@ EOF
             10)
                if [ ! -f "$UP_SCRIPT" ]; then
                    echo "❌ Файл $UP_SCRIPT не найден! Сначала выполните установку."
-               elif grep -qE "^iptables.*-A POSTROUTING.*-o wg0 -j MASQUERADE" "$UP_SCRIPT"; then
-                   sed -i '/-o wg0 -j MASQUERADE/d' "$UP_SCRIPT"
-                   while iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null; do :; done
-                   VPN_SUB=$(grep "^Address" "$WG_CONF" 2>/dev/null | awk '{print $3}' | head -1 | sed 's/\.[0-9]*\//.0\//')
-                   [ -n "$VPN_SUB" ] && while iptables -t nat -D POSTROUTING -d "$VPN_SUB" -o wg0 -j MASQUERADE 2>/dev/null; do :; done
-                   echo -e "✅ Реальные IP \e[1;32mВКЛЮЧЕНЫ\e[0m (MASQUERADE на wg0 удален; на роутере нужен PBR)."
+               elif grep -qE "^iptables.*-A POSTROUTING.*-o awg0 -j MASQUERADE" "$UP_SCRIPT"; then
+                   sed -i '/-o awg0 -j MASQUERADE/d' "$UP_SCRIPT"
+                   while iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null; do :; done
+                   VPN_SUB=$(grep "^Address" "$AWG_CONF" 2>/dev/null | awk '{print $3}' | head -1 | sed 's/\.[0-9]*\//.0\//')
+                   [ -n "$VPN_SUB" ] && while iptables -t nat -D POSTROUTING -d "$VPN_SUB" -o awg0 -j MASQUERADE 2>/dev/null; do :; done
+                   echo -e "✅ Реальные IP \e[1;32mВКЛЮЧЕНЫ\e[0m (MASQUERADE на awg0 удален; на роутере нужен PBR)."
                else
                    sed -i '/^exit 0/d' "$UP_SCRIPT"
-                   echo "iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true" >> "$UP_SCRIPT"
-                   echo "iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE" >> "$UP_SCRIPT"
+                   echo "iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null || true" >> "$UP_SCRIPT"
+                   echo "iptables -t nat -A POSTROUTING -o awg0 -j MASQUERADE" >> "$UP_SCRIPT"
                    echo "exit 0" >> "$UP_SCRIPT"
-                   iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
-                   iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
-                   echo -e "⚠️ Реальные IP \e[1;31mВЫКЛЮЧЕНЫ\e[0m (включен NAT/MASQUERADE на wg0)."
+                   iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null || true
+                   iptables -t nat -A POSTROUTING -o awg0 -j MASQUERADE
+                   echo -e "⚠️ Реальные IP \e[1;31mВЫКЛЮЧЕНЫ\e[0m (включен NAT/MASQUERADE на awg0)."
                fi
                ;;
             11)
@@ -614,7 +685,7 @@ EOF
 # ПАУЗА / РАЗБЛОКИРОВКА КЛИЕНТА
 toggle_client_pause() {
     echo -e "\n\e[1;34m=== ⏸️ ПАУЗА / РАЗБЛОКИРОВКА КЛИЕНТА ===\e[0m"
-    [ ! -f "$WG_CONF" ] && { echo "❌ Файл $WG_CONF не найден!"; read -p "Enter..." temp; return; }
+    [ ! -f "$AWG_CONF" ] && { echo "❌ Файл $AWG_CONF не найден!"; read -p "Enter..." temp; return; }
 
     declare -a names_list
     declare -A is_paused_map
@@ -640,7 +711,7 @@ toggle_client_pause() {
                 current_name=""
             fi
         fi
-    done < "$WG_CONF"
+    done < "$AWG_CONF"
 
     [ "$i" -eq 0 ] && { echo "Список пуст."; read -p "Enter..." temp; return; }
 
@@ -650,17 +721,17 @@ toggle_client_pause() {
 
     if [[ "$P_NUM" =~ ^[0-9]+$ ]] && [ "$P_NUM" -lt "$i" ]; then
         SEL_NAME="${names_list[$P_NUM]}"
-        LINE=$(grep -n "^# Client: ${SEL_NAME}$" "$WG_CONF" | cut -d: -f1 | head -1)
+        LINE=$(grep -n "^# Client: ${SEL_NAME}$" "$AWG_CONF" | cut -d: -f1 | head -1)
         if [ -n "$LINE" ]; then
             S_LINE=$((LINE + 1))
             E_LINE=$((LINE + 3))
             if [ "${is_paused_map[$SEL_NAME]}" == "1" ]; then
-                sed -i "${S_LINE},${E_LINE}s/^#PAUSED#//" "$WG_CONF"
-                reload_wg_peers
+                sed -i "${S_LINE},${E_LINE}s/^#PAUSED#//" "$AWG_CONF"
+                reload_awg_peers
                 echo -e "✅ Клиент \e[1;32m$SEL_NAME\e[0m РАЗБЛОКИРОВАН (доступ восстановлен)."
             else
-                sed -i "${S_LINE},${E_LINE}s/^/#PAUSED#/" "$WG_CONF"
-                reload_wg_peers
+                sed -i "${S_LINE},${E_LINE}s/^/#PAUSED#/" "$AWG_CONF"
+                reload_awg_peers
                 echo -e "⏸️ Клиент \e[1;33m$SEL_NAME\e[0m ПОСТАВЛЕН НА ПАУЗУ (ключи и порты сохранены)."
             fi
         fi
@@ -675,7 +746,7 @@ manage_subnets() {
     while true; do
         clear
         echo -e "\e[1;34m=== 🔀 ЛОКАЛЬНЫЕ ПОДСЕТИ (SITE-TO-SITE) ===\e[0m"
-        [ ! -f "$WG_CONF" ] && { echo "❌ Файл $WG_CONF не найден!"; read -p "Enter..." temp; return; }
+        [ ! -f "$AWG_CONF" ] && { echo "❌ Файл $AWG_CONF не найден!"; read -p "Enter..." temp; return; }
 
         declare -a names_list
         declare -A aips_map
@@ -694,7 +765,7 @@ manage_subnets() {
                     current_name=""
                 fi
             fi
-        done < "$WG_CONF"
+        done < "$AWG_CONF"
 
         [ "$i" -eq 0 ] && { echo "Список пуст."; read -p "Enter..." temp; return; }
 
@@ -708,7 +779,7 @@ manage_subnets() {
 
         C_NAME="${names_list[$S_NUM]}"
         CUR_AIPS="${aips_map[$C_NAME]}"
-        LINE=$(grep -n "^# Client: ${C_NAME}$" "$WG_CONF" | cut -d: -f1 | head -1)
+        LINE=$(grep -n "^# Client: ${C_NAME}$" "$AWG_CONF" | cut -d: -f1 | head -1)
         AIPS_LINE=$((LINE + 3))
 
         echo -e "\nКлиент: \e[1;32m$C_NAME\e[0m"
@@ -728,9 +799,9 @@ manage_subnets() {
                     echo "⚠️ Эта подсеть уже добавлена."
                 else
                     NEW_VAL="${CUR_AIPS}, ${NEW_SUB}"
-                    sed -i "${AIPS_LINE}s|AllowedIPs = .*|AllowedIPs = ${NEW_VAL}|" "$WG_CONF"
-                    reload_wg_peers
-                    ip route replace "$NEW_SUB" dev wg0 2>/dev/null
+                    sed -i "${AIPS_LINE}s|AllowedIPs = .*|AllowedIPs = ${NEW_VAL}|" "$AWG_CONF"
+                    reload_awg_peers
+                    ip route replace "$NEW_SUB" dev awg0 2>/dev/null
                     echo -e "✅ Подсеть \e[1;32m$NEW_SUB\e[0m добавлена к $C_NAME и маршрут прописан."
                 fi
                 ;;
@@ -742,9 +813,9 @@ manage_subnets() {
                     echo "❌ Нельзя удалить основной VPN IP клиента ($MAIN_IP)!"
                 elif [[ "$CUR_AIPS" == *"$DEL_SUB"* ]]; then
                     NEW_VAL=$(echo "$CUR_AIPS" | sed "s|, *${DEL_SUB}||g" | sed "s|${DEL_SUB}, *||g")
-                    sed -i "${AIPS_LINE}s|AllowedIPs = .*|AllowedIPs = ${NEW_VAL}|" "$WG_CONF"
-                    reload_wg_peers
-                    ip route del "$DEL_SUB" dev wg0 2>/dev/null || true
+                    sed -i "${AIPS_LINE}s|AllowedIPs = .*|AllowedIPs = ${NEW_VAL}|" "$AWG_CONF"
+                    reload_awg_peers
+                    ip route del "$DEL_SUB" dev awg0 2>/dev/null || true
                     echo -e "✅ Подсеть \e[1;33m$DEL_SUB\e[0m удалена у $C_NAME."
                 else
                     echo "⚠️ Подсеть $DEL_SUB не найдена у этого клиента."
@@ -762,7 +833,7 @@ monitor_connections() {
         clear
         echo -e "=== 📡 ЖИВЫЕ ПОДКЛЮЧЕНИЯ ==="
         echo "1) 🔍 Активные подключения на проброшенные порты (conntrack)"
-        echo "2) 📊 Скорость трафика в реальном времени (iftop на wg0)"
+        echo "2) 📊 Скорость трафика в реальном времени (iftop на awg0)"
         echo "0) 🔙 Назад"
         read -p "Выбор: " MC_OPT
 
@@ -775,7 +846,7 @@ monitor_connections() {
                 while true; do
                     clear
                     echo -e "\e[1;34m=== 🔍 АКТИВНЫЕ ПОДКЛЮЧЕНИЯ (DNAT / ПРОБРОС ПОРТОВ) ===\e[0m"
-                    printf "\e[1;33m %-6s %-18s %-12s %-22s %-12s\e[0m\n" "PROTO" "EXTERNAL IP" "VPS PORT" "TARGET (WG)" "STATE"
+                    printf "\e[1;33m %-6s %-18s %-12s %-22s %-12s\e[0m\n" "PROTO" "EXTERNAL IP" "VPS PORT" "TARGET (AWG)" "STATE"
                     echo " --------------------------------------------------------------------------"
                     CONN_OUT=$(conntrack -L --dst-nat 2>/dev/null | grep -E "tcp|udp")
                     if [ -z "$CONN_OUT" ]; then
@@ -805,7 +876,7 @@ monitor_connections() {
                 fi
                 echo "Запуск iftop (нажмите 'q' для выхода)..."
                 sleep 1
-                iftop -i wg0 -n -P
+                iftop -i awg0 -n -P
                 ;;
             0) break ;;
         esac
@@ -832,8 +903,8 @@ apply_mirror_limit() {
     fi
 
     cat <<EOF >> "$UP_SCRIPT"
-tc class add dev wg0 parent 1:1 classid 1:$ID_CLASS htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
-tc filter add dev wg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID_CLASS 2>/dev/null || true # Client:$NAME
+tc class add dev awg0 parent 1:1 classid 1:$ID_CLASS htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
+tc filter add dev awg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID_CLASS 2>/dev/null || true # Client:$NAME
 
 tc class add dev ifb0 parent 1:1 classid 1:$ID_CLASS htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
 tc filter add dev ifb0 protocol ip parent 1:0 prio 1 u32 match ip src $IP flowid 1:$ID_CLASS 2>/dev/null || true # Client:$NAME
@@ -848,10 +919,10 @@ full_setup() {
     REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
     [ -z "$CACHED_IP" ] && CACHED_IP=$(get_ext_ip)
     clear
-    echo -e "\e[1;32m=== 🛠 ПОЛНАЯ УСТАНОВКА СИСТЕМЫ ===\e[0m"
+    echo -e "\e[1;32m=== 🛠 ПОЛНАЯ УСТАНОВКА СИСТЕМЫ (AmneziaWG) ===\e[0m"
 
     while true; do
-        echo -e "\n--- 1. Подсеть VPN ---"
+        echo -e "\n--- 1. Подсеть AmneziaWG ---"
         echo -e "1) 10.252.1.0/24\n2) 10.0.0.0/24\n3) 10.8.0.0/24\n4) 172.16.0.0/24\n5) 192.168.10.0/24"
         read -p "Выбор [1]: " WG_SUB_CHOICE
         case ${WG_SUB_CHOICE:-1} in
@@ -862,14 +933,20 @@ full_setup() {
             *) WG_SUBNET="10.252.1.0/24" ;;
         esac
         WG_BASE=$(echo "$WG_SUBNET" | cut -d. -f1-3)
-        if ip route | grep -v "wg0" | grep -q "$WG_BASE"; then
+        if ip route | grep -v "awg0" | grep -q "$WG_BASE"; then
             echo -e "\e[1;31m⚠️ ОШИБКА: Конфликт подсети! Выберите другую.\e[0m"
             continue
         fi
         break
     done
 
-    echo -e "\n--- 2. Выберите DNS ---"
+    echo -e "\n--- 2. Порт AmneziaWG (UDP) ---"
+    read -p "Введите порт [${AWG_PORT}]: " IN_AWG_PORT
+    if [[ "$IN_AWG_PORT" =~ ^[0-9]+$ ]]; then
+        AWG_PORT="$IN_AWG_PORT"
+    fi
+
+    echo -e "\n--- 3. Выберите DNS ---"
     echo -e "1) Quad9 (9.9.9.9)\n2) Google (8.8.8.8)\n3) Cloudflare (1.1.1.1)\n4) AdGuard (94.140.14.14)"
     read -p "Выбор [1]: " DNS_CHOICE
     case ${DNS_CHOICE:-1} in
@@ -879,20 +956,29 @@ full_setup() {
         *) USER_DNS="9.9.9.9" ;;
     esac
 
-    echo -e "\n--- 3. Режим проброса портов ---"
-    echo -e "1) NAT / MASQUERADE на wg0 (работает сразу на любом роутере)"
+    echo -e "\n--- 4. Режим проброса портов ---"
+    echo -e "1) NAT / MASQUERADE на awg0 (работает сразу на любом роутере)"
     echo -e "2) Реальные IP клиентов (требует настройки PBR на роутере)"
     read -p "Выбор [1]: " NAT_MODE_CHOICE
 
-    echo -e "\n--- 4. Проброс портов ---"
+    echo -e "\n--- 5. Проброс портов ---"
     read -p "Введите порты (напр: 80 443 8443:443) или Enter для пропуска: " USER_PORTS
 
-    echo -e "\n📦 Установка необходимых компонентов..."
-    apt-get update -y && apt-get install -y ufw wireguard fail2ban qrencode curl jq iptables iproute2 ipset conntrack
+    echo -e "\n📦 Установка необходимых компонентов и AmneziaWG..."
+    apt-get update -y && apt-get install -y software-properties-common python3-launchpadlib gnupg2 linux-headers-$(uname -r) fail2ban qrencode curl jq iptables iproute2 ipset conntrack
+
+    if ! command -v awg >/dev/null 2>&1 || ! modinfo amneziawg >/dev/null 2>&1; then
+        add-apt-repository -y ppa:amnezia/ppa
+        apt-get update -y && apt-get install -y amneziawg
+    fi
+    modprobe amneziawg 2>/dev/null || true
+
+    # Отключаем старый обычный WireGuard, если он был активен
+    systemctl disable --now wg-quick@wg0 2>/dev/null || true
 
     echo "options xt_recent ip_list_tot=15000" > /etc/modprobe.d/xt_recent.conf
-    modprobe -r xt_recent 2>/dev/null
-    modprobe xt_recent ip_list_tot=15000 2>/dev/null
+    modprobe -r xt_recent 2>/dev/null || true
+    modprobe xt_recent ip_list_tot=15000 2>/dev/null || true
 
     sed -i '/^#\?Port /d' "$SSH_CONF"
     sed -i "1i Port $SSH_PORT" "$SSH_CONF"
@@ -916,16 +1002,20 @@ EOF
         systemctl restart ssh || systemctl restart sshd
     fi
 
-    ufw --force reset
-    ufw allow "$SSH_PORT/tcp"
-    ufw allow "$WG_PORT/udp"
-    sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
-    echo "y" | ufw enable
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "$SSH_PORT/tcp" >/dev/null 2>&1 || true
+        ufw allow "$AWG_PORT/udp" >/dev/null 2>&1 || true
+        sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw 2>/dev/null || true
+        ufw reload >/dev/null 2>&1 || true
+    fi
 
-    cp "$0" /usr/local/bin/vps
-    chmod +x /usr/local/bin/vps
+    if [ "$(realpath "$0" 2>/dev/null)" != "/usr/local/bin/vps" ]; then
+        cp "$0" /usr/local/bin/vps
+        chmod +x /usr/local/bin/vps
+    fi
     grep -q "alias vps=" ~/.bashrc || echo "alias vps='sudo vps'" >> ~/.bashrc
 
+    mkdir -p "$AWG_DIR" "$CLIENT_DIR" "$SSH_KEY_DIR"
     SERVER_IP="${WG_BASE}.1"
     ROUTER_IP="${WG_BASE}.2"
 
@@ -934,46 +1024,49 @@ EOF
 # 1. ЯДРО
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 
-# 2. ОЧИСТКА ПРАВИЛ
+# 2. ВХОДЯЩИЙ ПОРТ AWG
+iptables -C INPUT -p udp --dport $AWG_PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport $AWG_PORT -j ACCEPT
+
+# 3. ОЧИСТКА ПРАВИЛ
 iptables -t nat -D POSTROUTING -s $WG_SUBNET -o $REAL_IF -j MASQUERADE 2>/dev/null || true
 iptables -t nat -D POSTROUTING -o $REAL_IF -j MASQUERADE 2>/dev/null || true
 iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
-# Сброс шейпера (включая ingress на wg0)
-tc qdisc del dev wg0 root 2>/dev/null || true
-tc qdisc del dev wg0 ingress 2>/dev/null || true
+# Сброс шейпера (включая ingress на awg0)
+tc qdisc del dev awg0 root 2>/dev/null || true
+tc qdisc del dev awg0 ingress 2>/dev/null || true
 tc qdisc del dev ifb0 root 2>/dev/null || true
 ip link delete ifb0 2>/dev/null || true
 
-# 3. NAT, FORWARD и MSS Clamping
+# 4. NAT, FORWARD и MSS Clamping
 iptables -t nat -A POSTROUTING -o $REAL_IF -j MASQUERADE
 iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i wg0 -j ACCEPT
-iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o wg0 -j ACCEPT
+iptables -C FORWARD -i awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i awg0 -j ACCEPT
+iptables -C FORWARD -o awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o awg0 -j ACCEPT
 EOF
 
     if [ "${NAT_MODE_CHOICE:-1}" != "2" ]; then
         cat <<EOF >> "$UP_SCRIPT"
-iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
-iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
+iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null || true
+iptables -t nat -A POSTROUTING -o awg0 -j MASQUERADE
 EOF
     fi
 
     cat <<'EOF' >> "$UP_SCRIPT"
 
-# 4. IFB и шейпер (активируется только если заданы лимиты скорости)
-if grep -q "^tc class add dev wg0.*# Client:" "$0" 2>/dev/null; then
-    tc qdisc add dev wg0 root handle 1: htb default 10 2>/dev/null || true
-    tc class add dev wg0 parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null || true
-    tc class add dev wg0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 2>/dev/null || true
+# 5. IFB и шейпер (активируется только если заданы лимиты скорости)
+if grep -q "^tc class add dev awg0.*# Client:" "$0" 2>/dev/null; then
+    tc qdisc add dev awg0 root handle 1: htb default 10 2>/dev/null || true
+    tc class add dev awg0 parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null || true
+    tc class add dev awg0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 2>/dev/null || true
 
     if modprobe ifb numifbs=1 2>/dev/null && ip link add name ifb0 type ifb 2>/dev/null && ip link set dev ifb0 up 2>/dev/null; then
         tc qdisc add dev ifb0 root handle 1: htb default 10 2>/dev/null || true
         tc class add dev ifb0 parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null || true
         tc class add dev ifb0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 2>/dev/null || true
-        tc qdisc add dev wg0 handle ffff: ingress 2>/dev/null || true
-        tc filter add dev wg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 2>/dev/null || true
+        tc qdisc add dev awg0 handle ffff: ingress 2>/dev/null || true
+        tc filter add dev awg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 2>/dev/null || true
     fi
 fi
 
@@ -991,7 +1084,7 @@ EOF
             if ! [[ "$ext_p" =~ ^[0-9]+$ ]] || ! [[ "$int_p" =~ ^[0-9]+$ ]]; then
                 continue
             fi
-            ufw allow "$ext_p"
+            ufw allow "$ext_p" >/dev/null 2>&1 || true
             echo "iptables -t nat -D PREROUTING -i $REAL_IF -p tcp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p 2>/dev/null || true # Port:$ext_p" >> "$UP_SCRIPT"
             echo "iptables -t nat -D PREROUTING -i $REAL_IF -p udp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p 2>/dev/null || true # Port:$ext_p" >> "$UP_SCRIPT"
             echo "iptables -t nat -A PREROUTING -i $REAL_IF -p tcp --dport $ext_p -j DNAT --to-destination $ROUTER_IP:$int_p # Port:$ext_p" >> "$UP_SCRIPT"
@@ -1001,20 +1094,30 @@ EOF
     echo "exit 0" >> "$UP_SCRIPT"
     chmod +x "$UP_SCRIPT"
 
-    SERVER_PRIV=$(wg genkey); SERVER_PUB=$(echo "$SERVER_PRIV" | wg pubkey)
-    cat <<EOF > "$WG_CONF"
+    gen_awg_params
+    SERVER_PRIV=$(awg genkey); SERVER_PUB=$(echo "$SERVER_PRIV" | awg pubkey)
+    cat <<EOF > "$AWG_CONF"
 [Interface]
 Address = $SERVER_IP/24
-ListenPort = $WG_PORT
+ListenPort = $AWG_PORT
 PrivateKey = $SERVER_PRIV
+Jc = $AWG_JC
+Jmin = $AWG_JMIN
+Jmax = $AWG_JMAX
+S1 = $AWG_S1
+S2 = $AWG_S2
+H1 = $AWG_H1
+H2 = $AWG_H2
+H3 = $AWG_H3
+H4 = $AWG_H4
 PostUp = $UP_SCRIPT
-PostDown = iptables -t nat -F; iptables -P FORWARD ACCEPT; ip link delete ifb0 2>/dev/null || true
+PostDown = ip link delete ifb0 2>/dev/null || true
 EOF
 
     echo "Создаем клиента Router ($ROUTER_IP)..."
     generate_peer_config "Router" "$ROUTER_IP" "$USER_DNS" "$SERVER_PUB" "true"
 
-    systemctl enable wg-quick@wg0 && systemctl restart wg-quick@wg0
+    systemctl enable awg-quick@awg0 && systemctl restart awg-quick@awg0
 
     clear
     CURRENT_PASS_AUTH=$(grep -v "^#" "$SSH_CONF" 2>/dev/null | grep "PasswordAuthentication" | awk '{print $2}')
@@ -1025,13 +1128,13 @@ EOF
     fi
 
     echo -e "\e[1;32m=============================================\e[0m"
-    echo -e "\e[1;32m✅ УСТАНОВКА ЗАВЕРШЕНА! Новый порт SSH: $SSH_PORT ⚠️\e[0m"
+    echo -e "\e[1;32m✅ УСТАНОВКА AmneziaWG ЗАВЕРШЕНА! SSH: $SSH_PORT | AWG: $AWG_PORT\e[0m"
     echo -e "\e[1;32m=============================================\e[0m"
-    echo -e "\n\e[1;33m📁 Конфиг роутера для скачивания (SFTP):\e[0m"
-    echo -e "\e[1;36m$CLIENT_DIR/Router.conf\e[0m"
-    echo -e "\n\e[1;33m🚀 Как зайти в меню повторно:\e[0m"
-    echo -e "Просто введите команду: \e[1;32mvps\e[0m"
-    echo -e "\n$SSH_MSG"
+    echo -e "\n\e[1;33m📁 Конфиг роутера (SFTP):\e[0m \e[1;36m$CLIENT_DIR/Router.conf\e[0m"
+    echo -e "\n\e[1;33m📱 QR-код для AmneziaWG:\e[0m"
+    qrencode -t ansiutf8 < "$CLIENT_DIR/Router.conf" 2>/dev/null
+    echo -e "\n\e[1;33m🚀 Меню:\e[0m \e[1;32mvps\e[0m"
+    echo -e "$SSH_MSG"
     echo -e "\e[1;32m=============================================\e[0m"
     read -p "Нажмите Enter, чтобы войти в меню..." temp
 }
@@ -1121,7 +1224,7 @@ setup_acme_ip() {
 
     systemctl stop caddy >/dev/null 2>&1
     fuser -k 80/tcp >/dev/null 2>&1
-    ufw allow 80/tcp >/dev/null 2>&1
+    ufw allow 80/tcp >/dev/null 2>&1 || true
 
     mkdir -p /root/cert/ip
 
@@ -1150,7 +1253,7 @@ setup_acme_domain() {
 
     systemctl stop caddy >/dev/null 2>&1
     fuser -k 80/tcp >/dev/null 2>&1
-    ufw allow 80/tcp >/dev/null 2>&1
+    ufw allow 80/tcp >/dev/null 2>&1 || true
 
     mkdir -p /root/cert/domain
 
@@ -1252,7 +1355,7 @@ manage_web_panel() {
             1)
                 if systemctl is-active --quiet ttyd; then
                     systemctl stop ttyd && systemctl disable ttyd
-                    [ -n "$CUR_PORT" ] && ufw delete allow "$CUR_PORT/tcp" > /dev/null 2>&1
+                    [ -n "$CUR_PORT" ] && ufw delete allow "$CUR_PORT/tcp" > /dev/null 2>&1 || true
                     echo -e "${red}Панель остановлена.${plain}"
                 else
                     echo -e "\n${green}--- НАСТРОЙКА ЗАПУСКА ---${plain}"
@@ -1279,11 +1382,11 @@ manage_web_panel() {
                         else
                            SSL_OPTS=""
                         fi
-                        ufw allow "$W_PORT/tcp" > /dev/null 2>&1
+                        ufw allow "$W_PORT/tcp" > /dev/null 2>&1 || true
                     else
                         IP_BIND="127.0.0.1"
                         SSL_OPTS=""
-                        ufw delete allow "$W_PORT/tcp" > /dev/null 2>&1
+                        ufw delete allow "$W_PORT/tcp" > /dev/null 2>&1 || true
                     fi
 
                     cat <<EOF > /etc/systemd/system/ttyd.service
@@ -1402,26 +1505,24 @@ install_bot_logic() {
     echo "TOKEN=\"$TOKEN\"" > /root/.tg_config
     echo "ADMIN_ID=\"$ID\"" >> /root/.tg_config
 
-    echo "🏗 Установка бота..."
+    echo "🏗 Установка бота (AmneziaWG)..."
 
     systemctl stop tgbot 2>/dev/null
     pkill -f "/root/tg_bot.py" 2>/dev/null || true
 
     echo "📦 Установка библиотек (может занять до 5 минут)..."
     apt-get update -y >/dev/null 2>&1
-    apt-get install -y ipset curl geoip-bin iproute2 ufw wireguard qrencode jq python3-pip conntrack >/dev/null 2>&1
+    apt-get install -y ipset curl geoip-bin iproute2 qrencode jq python3-pip conntrack >/dev/null 2>&1
 
     pip3 install pyTelegramBotAPI --break-system-packages 2>/dev/null || pip3 install pyTelegramBotAPI
 
-    mkdir -p /root/scripts /etc/ipset /root/wg_clients /etc/wireguard/ssh_key /root/.ssh
+    mkdir -p /root/scripts /etc/ipset "$CLIENT_DIR" "$SSH_KEY_DIR" /root/.ssh
     chmod 700 /root/.ssh
     touch /root/.ssh/authorized_keys
     chmod 600 /root/.ssh/authorized_keys
     touch /etc/ipset/whitelist.conf
 
-    UP_SCRIPT="/etc/wireguard/up.sh"
-
-    modprobe ifb numifbs=1 2>/dev/null
+    modprobe ifb numifbs=1 2>/dev/null || true
     grep -q "ifb" /etc/modules || echo "ifb" >> /etc/modules
 
     # Создаем up.sh только если он еще не существует (чтобы не затирать порты и лимиты!)
@@ -1431,13 +1532,15 @@ install_bot_logic() {
 # 1. ЯДРО
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 DEV=$(ip -4 route show default | awk '/default/ {print $5; exit}')
+AWG_P=$(grep "^ListenPort" /etc/amnezia/amneziawg/awg0.conf 2>/dev/null | awk '{print $3}')
+[ -n "$AWG_P" ] && (iptables -C INPUT -p udp --dport "$AWG_P" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport "$AWG_P" -j ACCEPT)
 
 # 2. ОЧИСТКА ПРАВИЛ
 iptables -t nat -D POSTROUTING -o $DEV -j MASQUERADE 2>/dev/null || true
 iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
-tc qdisc del dev wg0 root >/dev/null 2>&1 || true
-tc qdisc del dev wg0 ingress >/dev/null 2>&1 || true
+tc qdisc del dev awg0 root >/dev/null 2>&1 || true
+tc qdisc del dev awg0 ingress >/dev/null 2>&1 || true
 tc qdisc del dev ifb0 root >/dev/null 2>&1 || true
 ip link delete ifb0 2>/dev/null || true
 
@@ -1445,23 +1548,23 @@ ip link delete ifb0 2>/dev/null || true
 iptables -t nat -A POSTROUTING -o $DEV -j MASQUERADE
 iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i wg0 -j ACCEPT
-iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o wg0 -j ACCEPT
-iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
-iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
+iptables -C FORWARD -i awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i awg0 -j ACCEPT
+iptables -C FORWARD -o awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o awg0 -j ACCEPT
+iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null || true
+iptables -t nat -A POSTROUTING -o awg0 -j MASQUERADE
 
 # 4. IFB и шейпер (активируется только при наличии лимитов)
-if grep -q "^tc class add dev wg0.*# Client:" "$0" 2>/dev/null; then
-    tc qdisc add dev wg0 root handle 1: htb default 10 >/dev/null 2>&1 || true
-    tc class add dev wg0 parent 1: classid 1:1 htb rate 1000mbit >/dev/null 2>&1 || true
-    tc class add dev wg0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 >/dev/null 2>&1 || true
+if grep -q "^tc class add dev awg0.*# Client:" "$0" 2>/dev/null; then
+    tc qdisc add dev awg0 root handle 1: htb default 10 >/dev/null 2>&1 || true
+    tc class add dev awg0 parent 1: classid 1:1 htb rate 1000mbit >/dev/null 2>&1 || true
+    tc class add dev awg0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 >/dev/null 2>&1 || true
 
     if modprobe ifb numifbs=1 2>/dev/null && ip link add name ifb0 type ifb 2>/dev/null && ip link set dev ifb0 up 2>/dev/null; then
         tc qdisc add dev ifb0 root handle 1: htb default 10 >/dev/null 2>&1 || true
         tc class add dev ifb0 parent 1: classid 1:1 htb rate 1000mbit >/dev/null 2>&1 || true
         tc class add dev ifb0 parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit prio 0 >/dev/null 2>&1 || true
-        tc qdisc add dev wg0 handle ffff: ingress >/dev/null 2>&1 || true
-        tc filter add dev wg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 >/dev/null 2>&1 || true
+        tc qdisc add dev awg0 handle ffff: ingress >/dev/null 2>&1 || true
+        tc filter add dev awg0 parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0 >/dev/null 2>&1 || true
     fi
 fi
 
@@ -1481,7 +1584,7 @@ EOF
     cat <<'EOF' > /root/scripts/geoip_on.sh
 #!/bin/bash
 COUNTRIES=$1
-UP_SCRIPT="/etc/wireguard/up.sh"
+UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
 IPSET_FILE="/etc/ipset/whitelist.conf"
 REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 [ -z "$COUNTRIES" ] && echo "EMPTY" && exit 1
@@ -1516,7 +1619,7 @@ EOF
 
     cat <<'EOF' > /root/scripts/geoip_off.sh
 #!/bin/bash
-UP_SCRIPT="/etc/wireguard/up.sh"
+UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
 REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
 iptables -D FORWARD -i "$REAL_IF" -m state --state NEW -m set ! --match-set whitelist src -j DROP 2>/dev/null
 ipset destroy whitelist 2>/dev/null
@@ -1532,22 +1635,22 @@ EOF
     # REAL IP TOGGLE FOR BOT
     cat <<'EOF' > /root/scripts/realip_toggle.sh
 #!/bin/bash
-UP_SCRIPT="/etc/wireguard/up.sh"
-WG_CONF="/etc/wireguard/wg0.conf"
+UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
+AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"
 if [ ! -f "$UP_SCRIPT" ]; then echo "ERROR"; exit 1; fi
-if grep -qE "^iptables.*-A POSTROUTING.*-o wg0 -j MASQUERADE" "$UP_SCRIPT"; then
-    sed -i '/-o wg0 -j MASQUERADE/d' "$UP_SCRIPT"
-    while iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null; do :; done
-    VPN_SUB=$(grep "^Address" "$WG_CONF" 2>/dev/null | awk '{print $3}' | head -1 | sed 's/\.[0-9]*\//.0\//')
-    [ -n "$VPN_SUB" ] && while iptables -t nat -D POSTROUTING -d "$VPN_SUB" -o wg0 -j MASQUERADE 2>/dev/null; do :; done
+if grep -qE "^iptables.*-A POSTROUTING.*-o awg0 -j MASQUERADE" "$UP_SCRIPT"; then
+    sed -i '/-o awg0 -j MASQUERADE/d' "$UP_SCRIPT"
+    while iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null; do :; done
+    VPN_SUB=$(grep "^Address" "$AWG_CONF" 2>/dev/null | awk '{print $3}' | head -1 | sed 's/\.[0-9]*\//.0\//')
+    [ -n "$VPN_SUB" ] && while iptables -t nat -D POSTROUTING -d "$VPN_SUB" -o awg0 -j MASQUERADE 2>/dev/null; do :; done
     echo "REAL_ON"
 else
     sed -i '/^exit 0/d' "$UP_SCRIPT"
-    echo "iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true" >> "$UP_SCRIPT"
-    echo "iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE" >> "$UP_SCRIPT"
+    echo "iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null || true" >> "$UP_SCRIPT"
+    echo "iptables -t nat -A POSTROUTING -o awg0 -j MASQUERADE" >> "$UP_SCRIPT"
     echo "exit 0" >> "$UP_SCRIPT"
-    iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || true
-    iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
+    iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null || true
+    iptables -t nat -A POSTROUTING -o awg0 -j MASQUERADE
     echo "REAL_OFF"
 fi
 EOF
@@ -1556,17 +1659,17 @@ EOF
     # PAUSE TOGGLE FOR BOT
     cat <<'EOF' > /root/scripts/pause_client.sh
 #!/bin/bash
-NAME=$1; WG_CONF="/etc/wireguard/wg0.conf"
-LINE=$(grep -n "^# Client: ${NAME}$" "$WG_CONF" | cut -d: -f1 | head -1)
+NAME=$1; AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"
+LINE=$(grep -n "^# Client: ${NAME}$" "$AWG_CONF" | cut -d: -f1 | head -1)
 [ -z "$LINE" ] && echo "ERROR" && exit 1
 S=$((LINE + 1)); E=$((LINE + 3))
-if sed -n "${S}p" "$WG_CONF" | grep -q "^#PAUSED#"; then
-    sed -i "${S},${E}s/^#PAUSED#//" "$WG_CONF"
-    wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || systemctl restart wg-quick@wg0
+if sed -n "${S}p" "$AWG_CONF" | grep -q "^#PAUSED#"; then
+    sed -i "${S},${E}s/^#PAUSED#//" "$AWG_CONF"
+    awg syncconf awg0 <(awg-quick strip awg0) 2>/dev/null || systemctl restart awg-quick@awg0
     echo "RESUMED"
 else
-    sed -i "${S},${E}s/^/#PAUSED#/" "$WG_CONF"
-    wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || systemctl restart wg-quick@wg0
+    sed -i "${S},${E}s/^/#PAUSED#/" "$AWG_CONF"
+    awg syncconf awg0 <(awg-quick strip awg0) 2>/dev/null || systemctl restart awg-quick@awg0
     echo "PAUSED"
 fi
 EOF
@@ -1579,8 +1682,8 @@ BACKUP_DIR="/root/vps_backups"
 mkdir -p "$BACKUP_DIR"
 ARCHIVE="$BACKUP_DIR/vps_backup_$(date '+%Y-%m-%d_%H-%M-%S').tar.gz"
 PATHS=()
-[ -d /etc/wireguard ] && PATHS+=("/etc/wireguard")
-[ -d /root/wg_clients ] && PATHS+=("/root/wg_clients")
+[ -d /etc/amnezia/amneziawg ] && PATHS+=("/etc/amnezia/amneziawg")
+[ -d /root/awg_clients ] && PATHS+=("/root/awg_clients")
 [ -d /etc/ipset ] && PATHS+=("/etc/ipset")
 [ -f /root/.tg_config ] && PATHS+=("/root/.tg_config")
 if [ ${#PATHS[@]} -eq 0 ]; then echo "ERROR"; exit 1; fi
@@ -1599,13 +1702,13 @@ send_msg() {
         -d "chat_id=$ADMIN_ID" -d "parse_mode=HTML" --data-urlencode "text=$1" >/dev/null
 }
 
-# АВТОПОДНЯТИЕ WIREGUARD
-if ! systemctl is-active --quiet wg-quick@wg0; then
-    systemctl restart wg-quick@wg0
+# АВТОПОДНЯТИЕ AMNEZIAWG
+if ! systemctl is-active --quiet awg-quick@awg0; then
+    systemctl restart awg-quick@awg0
     sleep 5
-    if systemctl is-active --quiet wg-quick@wg0; then
-        send_msg "⚠️ <b>WireGuard упал!</b>
-🚑 Watchdog: Служба успешно перезапущена."
+    if systemctl is-active --quiet awg-quick@awg0; then
+        send_msg "⚠️ <b>AmneziaWG упал!</b>
+🚑 Watchdog: Служба awg-quick@awg0 успешно перезапущена."
     fi
 fi
 
@@ -1670,14 +1773,14 @@ EOF
     # STATUS.SH
     cat <<'EOF' > /root/scripts/status.sh
 #!/bin/bash
-WG_CONF="/etc/wireguard/wg0.conf"
+AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"
 SSH_CONF="/etc/ssh/sshd_config"
-UP_SCRIPT="/etc/wireguard/up.sh"
+UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
 
 EXT_IP=$(curl -4 -fsS --connect-timeout 3 https://api.ipify.org 2>/dev/null || curl -4 -fsS --connect-timeout 3 https://ifconfig.me 2>/dev/null)
 GW_IP=$(ip -4 route show default | awk '/default/ {print $3; exit}')
-VPN_NET=$(grep "^Address" "$WG_CONF" 2>/dev/null | awk '{print $3}' | head -1)
-WG_PORT=$(grep "ListenPort" "$WG_CONF" 2>/dev/null | awk '{print $3}')
+VPN_NET=$(grep "^Address" "$AWG_CONF" 2>/dev/null | awk '{print $3}' | head -1)
+AWG_PORT=$(grep "^ListenPort" "$AWG_CONF" 2>/dev/null | awk '{print $3}')
 SSH_PORT=$(grep "^Port " "$SSH_CONF" 2>/dev/null | awk '{print $2}'); [ -z "$SSH_PORT" ] && SSH_PORT="22"
 
 LOAD_AVG=$(awk '{print $1}' /proc/loadavg 2>/dev/null)
@@ -1687,14 +1790,14 @@ DISK_INFO=$(df -h / 2>/dev/null | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}')
 if grep -q "match-set whitelist" "$UP_SCRIPT" 2>/dev/null; then GEO="✅ ON"; else GEO="❌ OFF"; fi
 if systemctl is-active --quiet ttyd; then WEB="🖥 ON"; else WEB="❌ OFF"; fi
 if grep -q "^PasswordAuthentication no" "$SSH_CONF"; then SSH_MODE="🔐 KEY"; else SSH_MODE="🔓 PASS"; fi
-if grep -qE "^iptables.*-A POSTROUTING.*-o wg0 -j MASQUERADE" "$UP_SCRIPT" 2>/dev/null; then REALIP="❌ NAT"; else REALIP="✅ Real"; fi
+if grep -qE "^iptables.*-A POSTROUTING.*-o awg0 -j MASQUERADE" "$UP_SCRIPT" 2>/dev/null; then REALIP="❌ NAT"; else REALIP="✅ Real"; fi
 if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]; then BBR="⚡ ON"; else BBR="OFF"; fi
 if grep -q "clamp-mss-to-pmtu" "$UP_SCRIPT" 2>/dev/null; then MSS="✅ ON"; else MSS="OFF"; fi
 
 PORTS_INFO=$(grep "\-A PREROUTING.*DNAT" "$UP_SCRIPT" 2>/dev/null | grep "dport" | while read -r line; do
     if [[ "$line" =~ --dport\ ([0-9]+).*--to-destination\ ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+) ]]; then
         ep="${BASH_REMATCH[1]}"; ip="${BASH_REMATCH[2]}"; ip_p="${BASH_REMATCH[3]}"
-        c_name=$(grep -B 5 "$ip/32" "$WG_CONF" | grep "# Client:" | awk '{print $3}')
+        c_name=$(grep -B 5 "$ip/32" "$AWG_CONF" | grep "# Client:" | awk '{print $3}')
         [ -z "$c_name" ] && c_name="$ip"
         [ "$ep" == "$ip_p" ] && echo "$ep ➜ $c_name" || echo "$ep:$ip_p ➜ $c_name"
     fi
@@ -1702,11 +1805,11 @@ done | sort -u)
 
 [ -z "$PORTS_INFO" ] && PORTS_INFO="Нет"
 
-echo "<b>📊 СИСТЕМНАЯ СВОДКА:</b>"
+echo "<b>📊 СИСТЕМНАЯ СВОДКА (AmneziaWG):</b>"
 echo "📡 WAN: <code>$EXT_IP</code>"
 echo "🚪 Gateway: <code>$GW_IP</code>"
-echo "🕸 VPN Net: <code>$VPN_NET</code>"
-echo "🔌 WG Port: <code>$WG_PORT</code>"
+echo "🕸 AWG Net: <code>$VPN_NET</code>"
+echo "🔌 AWG Port: <code>$AWG_PORT</code>"
 echo "🛡 SSH: <code>$SSH_PORT</code> ($SSH_MODE)"
 echo "🌍 GeoIP: $GEO | Web: $WEB"
 echo "🌐 Real IP: $REALIP | BBR: $BBR | MSS: $MSS"
@@ -1723,8 +1826,8 @@ EOF
     cat <<'EOF' > /root/scripts/set_limit.sh
 #!/bin/bash
 NAME=$1; SPEED=$2
-UP_SCRIPT="/etc/wireguard/up.sh"; WG_CONF="/etc/wireguard/wg0.conf"
-IP=$(grep -A 3 "^# Client: ${NAME}$" "$WG_CONF" | grep AllowedIPs | awk '{print $3}' | cut -d/ -f1 | tr -d ',')
+UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"; AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"
+IP=$(grep -A 3 "^# Client: ${NAME}$" "$AWG_CONF" | grep AllowedIPs | awk '{print $3}' | cut -d/ -f1 | tr -d ',')
 [ -z "$IP" ] && echo "ERROR" && exit 1
 sed -i "/# Client:$NAME/d" "$UP_SCRIPT"
 sed -i '/^exit 0/d' "$UP_SCRIPT"
@@ -1744,8 +1847,8 @@ fi
 ID=$(echo "$IP" | cut -d. -f4)
 
 cat <<RULES >> "$UP_SCRIPT"
-tc class add dev wg0 parent 1:1 classid 1:$ID htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
-tc filter add dev wg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID 2>/dev/null || true # Client:$NAME
+tc class add dev awg0 parent 1:1 classid 1:$ID htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
+tc filter add dev awg0 protocol ip parent 1:0 prio 1 u32 match ip dst $IP flowid 1:$ID 2>/dev/null || true # Client:$NAME
 
 tc class add dev ifb0 parent 1:1 classid 1:$ID htb rate ${SPEED}mbit ceil ${SPEED}mbit burst ${BURST} cburst ${BURST} prio 1 2>/dev/null || true # Client:$NAME
 tc filter add dev ifb0 protocol ip parent 1:0 prio 1 u32 match ip src $IP flowid 1:$ID 2>/dev/null || true # Client:$NAME
@@ -1761,9 +1864,9 @@ EOF
     cat <<'EOF' > /root/scripts/add_port.sh
 #!/bin/bash
 CLIENT_NAME=$1; RAW_PORT=$2
-UP_SCRIPT="/etc/wireguard/up.sh"; WG_CONF="/etc/wireguard/wg0.conf"
+UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"; AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"
 REAL_IF=$(ip -4 route show default | awk '/default/ {print $5; exit}')
-TARGET_IP=$(grep -A 3 "^# Client: ${CLIENT_NAME}$" "$WG_CONF" | grep AllowedIPs | awk '{print $3}' | cut -d/ -f1 | tr -d ',')
+TARGET_IP=$(grep -A 3 "^# Client: ${CLIENT_NAME}$" "$AWG_CONF" | grep AllowedIPs | awk '{print $3}' | cut -d/ -f1 | tr -d ',')
 [ -z "$TARGET_IP" ] && echo "ERROR" && exit 1
 
 if [[ "$RAW_PORT" == *:* ]]; then
@@ -1777,8 +1880,7 @@ fi
 if ! [[ "$EXT_PORT" =~ ^[0-9]+$ ]] || ! [[ "$INT_PORT" =~ ^[0-9]+$ ]]; then echo "ERROR"; exit 1; fi
 if grep -q "\-A PREROUTING.*--dport $EXT_PORT " "$UP_SCRIPT"; then echo "BUSY"; exit 1; fi
 
-ufw allow "$EXT_PORT" >/dev/null 2>&1
-ufw route allow in on "$REAL_IF" out on wg0 to "$TARGET_IP" port "$INT_PORT" >/dev/null 2>&1
+ufw allow "$EXT_PORT" >/dev/null 2>&1 || true
 
 sed -i '/^exit 0/d' "$UP_SCRIPT"
 echo "iptables -t nat -D PREROUTING -i $REAL_IF -p tcp --dport $EXT_PORT -j DNAT --to-destination $TARGET_IP:$INT_PORT 2>/dev/null || true # Port:$EXT_PORT" >> "$UP_SCRIPT"
@@ -1787,7 +1889,7 @@ echo "iptables -t nat -A PREROUTING -i $REAL_IF -p tcp --dport $EXT_PORT -j DNAT
 echo "iptables -t nat -A PREROUTING -i $REAL_IF -p udp --dport $EXT_PORT -j DNAT --to-destination $TARGET_IP:$INT_PORT # Port:$EXT_PORT" >> "$UP_SCRIPT"
 echo "exit 0" >> "$UP_SCRIPT"
 
-systemctl restart wg-quick@wg0
+bash "$UP_SCRIPT" >/dev/null 2>&1
 echo "SUCCESS"
 EOF
     chmod +x /root/scripts/add_port.sh
@@ -1795,38 +1897,70 @@ EOF
     # DEL PORT
     cat <<'EOF' > /root/scripts/del_port.sh
 #!/bin/bash
-PORT=$1; UP_SCRIPT="/etc/wireguard/up.sh"
+PORT=$1; UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
 if grep -qE "(--dport $PORT |# Port:${PORT}(\b|$))" "$UP_SCRIPT"; then
     sed -i "/# Port:${PORT}\b/d" "$UP_SCRIPT"
     sed -i "/--dport $PORT /d" "$UP_SCRIPT"
     sed -i "/PORT_${PORT}\b/d" "$UP_SCRIPT"
-    ufw delete allow "$PORT" >/dev/null 2>&1
-    systemctl restart wg-quick@wg0
+    iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "--dport ${PORT}\b" | while read -r r; do
+        eval "iptables -t nat ${r/-A/-D}" 2>/dev/null || true
+    done
+    iptables -S FORWARD 2>/dev/null | grep -E -- "--name PORT_${PORT}\b" | while read -r r; do
+        eval "iptables ${r/-A/-D}" 2>/dev/null || true
+    done
+    ufw delete allow "$PORT" >/dev/null 2>&1 || true
     echo "SUCCESS"
 else echo "ERROR"; fi
 EOF
     chmod +x /root/scripts/del_port.sh
 
-    # ADD CLIENT (без разрыва соединений через wg syncconf)
+    # ADD CLIENT (AmneziaWG + QR PNG, без разрыва соединений через awg syncconf)
     cat <<'EOF' > /root/scripts/add.sh
 #!/bin/bash
-NAME=$1; [ -z "$NAME" ] && echo "ERROR" && exit 1
-WG_CONF="/etc/wireguard/wg0.conf"; CLIENT_DIR="/root/wg_clients"; mkdir -p "$CLIENT_DIR"
-WG_BASE=$(grep "^Address" "$WG_CONF" | head -1 | awk '{print $3}' | cut -d/ -f1 | cut -d. -f1-3)
-LAST_OCT=$(grep "AllowedIPs" "$WG_CONF" | grep -oP "$WG_BASE\.\d+" | cut -d. -f4 | sort -rn | head -1)
+NAME=$(echo "$1" | tr -cd 'a-zA-Z0-9_-')
+[ -z "$NAME" ] && echo "ERROR" && exit 1
+AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"; CLIENT_DIR="/root/awg_clients"; mkdir -p "$CLIENT_DIR"
+grep -q "^# Client: ${NAME}$" "$AWG_CONF" && echo "EXIST" && exit 1
+
+get_p() { grep -E "^[[:space:]]*$1[[:space:]]*=" "$AWG_CONF" 2>/dev/null | head -1 | awk -F'=' '{print $2}' | xargs; }
+JC=$(get_p Jc); JC=${JC:-4}
+JMIN=$(get_p Jmin); JMIN=${JMIN:-40}
+JMAX=$(get_p Jmax); JMAX=${JMAX:-70}
+S1=$(get_p S1); S1=${S1:-38}
+S2=$(get_p S2); S2=${S2:-64}
+H1=$(get_p H1); H1=${H1:-1024839101}
+H2=$(get_p H2); H2=${H2:-1759218403}
+H3=$(get_p H3); H3=${H3:-1482910485}
+H4=$(get_p H4); H4=${H4:-1928374651}
+
+WG_BASE=$(grep "^Address" "$AWG_CONF" | head -1 | awk '{print $3}' | cut -d/ -f1 | cut -d. -f1-3)
+LAST_OCT=$(grep "AllowedIPs" "$AWG_CONF" | grep -oP "$WG_BASE\.\d+" | cut -d. -f4 | sort -rn | head -1)
 NEW_IP="$WG_BASE.$(( ${LAST_OCT:-2} + 1 ))"
-PRIV=$(wg genkey); PUB=$(echo "$PRIV" | wg pubkey)
-SRV_PUB=$(grep "PrivateKey" "$WG_CONF" | awk '{print $3}' | wg pubkey)
+PRIV=$(awg genkey); PUB=$(echo "$PRIV" | awg pubkey)
+SRV_PUB=$(grep "^PrivateKey" "$AWG_CONF" | head -1 | awk '{print $3}' | awg pubkey)
 EXT_IP=$(curl -4 -fsS --connect-timeout 3 https://api.ipify.org 2>/dev/null || curl -4 -fsS --connect-timeout 3 https://ifconfig.me 2>/dev/null || curl -4 -fsS --connect-timeout 3 http://eth0.me 2>/dev/null)
-PORT=$(grep "ListenPort" "$WG_CONF" | awk '{print $3}')
-DETECTED_DNS=$(grep "DNS =" "$CLIENT_DIR/Router.conf" 2>/dev/null | awk '{print $3}')
-DNS_SRV=${DETECTED_DNS:-8.8.8.8}
-echo -e "\n# Client: $NAME\n[Peer]\nPublicKey = $PUB\nAllowedIPs = $NEW_IP/32" >> "$WG_CONF"
-cat <<CFG > "$CLIENT_DIR/$NAME.conf"
+PORT=$(grep "^ListenPort" "$AWG_CONF" | awk '{print $3}')
+DETECTED_DNS=$(grep "^DNS" "$CLIENT_DIR/Router.conf" 2>/dev/null | awk '{print $3}')
+DNS_SRV=${DETECTED_DNS:-9.9.9.9}
+
+[ -n "$(tail -c 1 "$AWG_CONF" 2>/dev/null)" ] && echo "" >> "$AWG_CONF"
+echo -e "# Client: $NAME\n[Peer]\nPublicKey = $PUB\nAllowedIPs = $NEW_IP/32" >> "$AWG_CONF"
+
+CONF_FILE="$CLIENT_DIR/$NAME.conf"
+cat <<CFG > "$CONF_FILE"
 [Interface]
 PrivateKey = $PRIV
 Address = $NEW_IP/24
 DNS = $DNS_SRV
+Jc = $JC
+Jmin = $JMIN
+Jmax = $JMAX
+S1 = $S1
+S2 = $S2
+H1 = $H1
+H2 = $H2
+H3 = $H3
+H4 = $H4
 [Peer]
 PublicKey = $SRV_PUB
 Endpoint = $EXT_IP:$PORT
@@ -1834,45 +1968,54 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 CFG
 
-wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || systemctl restart wg-quick@wg0
-echo "SUCCESS|$CLIENT_DIR/$NAME.conf"
+QR_FILE="/tmp/awg_qr_${NAME}.png"
+qrencode -s 8 -o "$QR_FILE" < "$CONF_FILE" 2>/dev/null || QR_FILE=""
+
+awg syncconf awg0 <(awg-quick strip awg0) 2>/dev/null || systemctl restart awg-quick@awg0
+echo "SUCCESS|$CONF_FILE|$QR_FILE"
 EOF
     chmod +x /root/scripts/add.sh
 
-    # DEL CLIENT (без разрыва соединений через wg syncconf)
+    # DEL CLIENT (без разрыва соединений через awg syncconf)
     cat <<'EOF' > /root/scripts/del.sh
 #!/bin/bash
-NAME=$1; WG_CONF="/etc/wireguard/wg0.conf"; UP_SCRIPT="/etc/wireguard/up.sh"
-LINE=$(grep -n "^# Client: ${NAME}$" "$WG_CONF" | cut -d: -f1 | head -1)
+NAME=$1; AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"; UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
+LINE=$(grep -n "^# Client: ${NAME}$" "$AWG_CONF" | cut -d: -f1 | head -1)
 if [ -n "$LINE" ]; then
     sed -i "/# Client:$NAME/d" "$UP_SCRIPT"
-    sed -i "${LINE},$((LINE + 3))d" "$WG_CONF"
-    sed -i '/^$/N;/^\n$/D' "$WG_CONF"
-    rm -f "/root/wg_clients/$NAME.conf"
-    wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || systemctl restart wg-quick@wg0
+    sed -i "${LINE},$((LINE + 3))d" "$AWG_CONF"
+    sed -i '/^$/N;/^\n$/D' "$AWG_CONF"
+    rm -f "/root/awg_clients/$NAME.conf" "/tmp/awg_qr_${NAME}.png"
+    awg syncconf awg0 <(awg-quick strip awg0) 2>/dev/null || systemctl restart awg-quick@awg0
     echo "SUCCESS"
 else echo "ERROR"; fi
 EOF
     chmod +x /root/scripts/del.sh
 
-    # LIST / GET FILE
+    # LIST / GET FILE (+ QR PNG)
     cat <<'EOF' > /root/scripts/list.sh
 #!/bin/bash
-grep "^# Client:" /etc/wireguard/wg0.conf | awk '{print $3}'
+grep "^# Client:" /etc/amnezia/amneziawg/awg0.conf 2>/dev/null | awk '{print $3}'
 EOF
     chmod +x /root/scripts/list.sh
 
     cat <<'EOF' > /root/scripts/get_file.sh
 #!/bin/bash
-NAME=$1; FILE="/root/wg_clients/$NAME.conf"
-if [ -f "$FILE" ]; then echo "FOUND|$FILE"; else echo "ERROR"; fi
+NAME=$1; FILE="/root/awg_clients/$NAME.conf"
+if [ -f "$FILE" ]; then
+    QR_FILE="/tmp/awg_qr_${NAME}.png"
+    qrencode -s 8 -o "$QR_FILE" < "$FILE" 2>/dev/null || QR_FILE=""
+    echo "FOUND|$FILE|$QR_FILE"
+else
+    echo "ERROR"
+fi
 EOF
     chmod +x /root/scripts/get_file.sh
 
     # CLIENTS INFO (с онлайн-статусом, паузой и трафиком)
     cat <<'EOF' > /root/scripts/clients.sh
 #!/bin/bash
-WG_CONF="/etc/wireguard/wg0.conf"; UP_SCRIPT="/etc/wireguard/up.sh"
+AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"; UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
 
 fmt_b() {
     local b=${1:-0}
@@ -1884,19 +2027,19 @@ fmt_b() {
 
 declare -A m_on m_tr
 NOW_TS=$(date +%s)
-if ip link show wg0 >/dev/null 2>&1; then
+if ip link show awg0 >/dev/null 2>&1; then
     while IFS=$'\t' read -r pub psk ep aips hs rx tx ka; do
         [ -z "$aips" ] && continue
         p_ip=$(echo "$aips" | cut -d',' -f1 | cut -d'/' -f1)
         if [ -n "$hs" ] && [ "$hs" -gt 0 ] && [ $((NOW_TS - hs)) -lt 180 ]; then m_on[$p_ip]="🟢"; else m_on[$p_ip]="⚪"; fi
         m_tr[$p_ip]=$(fmt_b $(( ${rx:-0} + ${tx:-0} )))
-    done < <(wg show wg0 dump 2>/dev/null | tail -n +2)
+    done < <(awg show awg0 dump 2>/dev/null | tail -n +2)
 fi
 
-echo "<b>👥 КЛИЕНТЫ:</b>"
-if [ -f "$WG_CONF" ]; then
-    grep "^# Client:" "$WG_CONF" | awk '{print $3}' | while read name; do
-        aip_line=$(grep -A 3 "^# Client: ${name}$" "$WG_CONF" | grep AllowedIPs | head -1)
+echo "<b>👥 КЛИЕНТЫ (AmneziaWG):</b>"
+if [ -f "$AWG_CONF" ]; then
+    grep "^# Client:" "$AWG_CONF" | awk '{print $3}' | while read name; do
+        aip_line=$(grep -A 3 "^# Client: ${name}$" "$AWG_CONF" | grep AllowedIPs | head -1)
         ip=$(echo "$aip_line" | awk '{print $3}' | cut -d/ -f1 | tr -d ',')
         if echo "$aip_line" | grep -q "^#PAUSED#"; then
             st="⏸️"
@@ -1915,9 +2058,9 @@ EOF
     # LIST LIMITS
     cat <<'EOF' > /root/scripts/list_limits.sh
 #!/bin/bash
-WG_CONF="/etc/wireguard/wg0.conf"; UP_SCRIPT="/etc/wireguard/up.sh"
-if [ -f "$WG_CONF" ]; then
-    grep "^# Client:" "$WG_CONF" | awk '{print $3}' | while read name; do
+AWG_CONF="/etc/amnezia/amneziawg/awg0.conf"; UP_SCRIPT="/etc/amnezia/amneziawg/up.sh"
+if [ -f "$AWG_CONF" ]; then
+    grep "^# Client:" "$AWG_CONF" | awk '{print $3}' | while read name; do
         LIMIT=$(grep "# Client:$name" "$UP_SCRIPT" 2>/dev/null | grep "rate" | head -1 | awk -F'rate ' '{print $2}' | awk '{print $1}' | sed 's/mbit//')
         [ -z "$LIMIT" ] && LIMIT="Unlim" || LIMIT="${LIMIT}Mb"
         echo "$name|$LIMIT"
@@ -1930,7 +2073,7 @@ EOF
     cat <<'EOF' > /root/scripts/ssh_keys.sh
 #!/bin/bash
 ACTION=$1; NAME=$2
-KEY_DIR="/etc/wireguard/ssh_key"; AUTH_FILE="/root/.ssh/authorized_keys"; mkdir -p "$KEY_DIR"
+KEY_DIR="/etc/amnezia/amneziawg/ssh_key"; AUTH_FILE="/root/.ssh/authorized_keys"; mkdir -p "$KEY_DIR"
 if [ "$ACTION" == "gen" ]; then
     SAFE_NAME=$(echo "$NAME" | tr -dc 'a-zA-Z0-9_-')
     KEY_PATH="$KEY_DIR/$SAFE_NAME"; if [ -f "$KEY_PATH" ]; then echo "EXIST"; exit 1; fi
@@ -1958,11 +2101,11 @@ if grep -q "^PasswordAuthentication no" "$CFG"; then
 else
     sed -i '/^PasswordAuthentication/d' "$CFG"; echo "PasswordAuthentication no" >> "$CFG"; STATUS="PASS_OFF"
 fi
-systemctl restart ssh; systemctl restart sshd; echo "$STATUS"
+systemctl restart ssh; systemctl restart sshd 2>/dev/null; echo "$STATUS"
 EOF
     chmod +x /root/scripts/ssh_toggle.sh
 
-    # PYTHON BOT
+    # PYTHON BOT (с отправкой .conf и QR-кода для AmneziaWG)
     cat <<EOF > /root/tg_bot.py
 import telebot
 import subprocess
@@ -2003,7 +2146,7 @@ def back_menu():
 @bot.message_handler(commands=['start'])
 def start(m):
     if m.from_user.id != ADMIN_ID: return
-    bot.send_message(m.chat.id, "🛡👋 <b>Привет, Хозяин! Сервер в норме.</b>", reply_markup=main_menu(), parse_mode='HTML')
+    bot.send_message(m.chat.id, "🛡👋 <b>Привет! Сервер AmneziaWG в норме.</b>", reply_markup=main_menu(), parse_mode='HTML')
 @bot.message_handler(func=lambda m: m.text == "🔙 Назад")
 def go_back(m): bot.send_message(m.chat.id, "Меню", reply_markup=main_menu())
 @bot.message_handler(func=lambda m: m.text == "🔙 Назад в Sec")
@@ -2022,7 +2165,7 @@ def send_bk(m):
     if "OK|" in res:
         try:
             with open(res.split("|")[1], 'rb') as f:
-                bot.send_document(m.chat.id, f, caption="💾 Резервная копия VPS", reply_markup=main_menu())
+                bot.send_document(m.chat.id, f, caption="💾 Резервная копия VPS (AWG)", reply_markup=main_menu())
         except Exception as e:
             bot.send_message(m.chat.id, f"❌ Ошибка отправки: {e}", reply_markup=main_menu())
     else:
@@ -2051,8 +2194,8 @@ def pause_u_2(m, items):
 @bot.message_handler(func=lambda m: m.text == "🌐 Реальные IP (Real/NAT)")
 def realip_tog(m):
     res = call_script('realip_toggle.sh')
-    if "REAL_ON" in res: msg = "✅ Реальные IP <b>ВКЛЮЧЕНЫ</b> (MASQUERADE на wg0 удален)."
-    elif "REAL_OFF" in res: msg = "⚠️ Реальные IP <b>ВЫКЛЮЧЕНЫ</b> (включен NAT/MASQUERADE на wg0)."
+    if "REAL_ON" in res: msg = "✅ Реальные IP <b>ВКЛЮЧЕНЫ</b> (MASQUERADE на awg0 удален)."
+    elif "REAL_OFF" in res: msg = "⚠️ Реальные IP <b>ВЫКЛЮЧЕНЫ</b> (включен NAT/MASQUERADE на awg0)."
     else: msg = "❌ Ошибка переключения."
     bot.send_message(m.chat.id, msg, parse_mode='HTML', reply_markup=security_menu())
 @bot.message_handler(func=lambda m: m.text == "🔑 SSH Ключи")
@@ -2141,43 +2284,58 @@ def clients_show(m):
     res = call_script('clients.sh')
     if len(res) < 20: res += "\n(Пусто)"
     mk = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    mk.add("📥 Скачать конфиг WG", "🔙 Назад")
+    mk.add("📥 Скачать конфиг + QR", "🔙 Назад")
     bot.send_message(m.chat.id, res, parse_mode='HTML', reply_markup=mk)
-@bot.message_handler(func=lambda m: m.text == "📥 Скачать конфиг WG")
-def wg_dl(m):
+@bot.message_handler(func=lambda m: m.text == "📥 Скачать конфиг + QR")
+def awg_dl(m):
     res = call_script('list.sh')
     if not res: bot.send_message(m.chat.id, "Нет клиентов.", reply_markup=main_menu()); return
     items = res.splitlines()
-    txt = "<b>📥 Скачать:</b>\n"
+    txt = "<b>📥 Скачать конфиг + QR (AmneziaWG):</b>\n"
     for i, item in enumerate(items, 1): txt += f"{i}. {item}\n"
     msg = bot.send_message(m.chat.id, txt + "\n👇 Цифра:", parse_mode='HTML', reply_markup=back_menu())
-    bot.register_next_step_handler(msg, wg_dl_2, items)
-def wg_dl_2(m, items):
+    bot.register_next_step_handler(msg, awg_dl_2, items)
+def awg_dl_2(m, items):
     if m.text == "🔙 Отмена": clients_show(m); return
     if not m.text.isdigit(): return
     idx = int(m.text) - 1
     if 0 <= idx < len(items):
         res = call_script('get_file.sh', items[idx])
-        if "FOUND" in res:
+        if "FOUND|" in res:
+            parts = res.split("|")
             try:
-                with open(res.split("|")[1], 'rb') as f:
-                    bot.send_document(m.chat.id, f, caption=f"📄 Config: {items[idx]}")
+                with open(parts[1], 'rb') as f:
+                    bot.send_document(m.chat.id, f, caption=f"📄 AmneziaWG Config: {items[idx]}")
             except: pass
+            if len(parts) > 2 and parts[2] and os.path.exists(parts[2]):
+                try:
+                    with open(parts[2], 'rb') as img:
+                        bot.send_photo(m.chat.id, img, caption=f"📱 QR для AmneziaWG: {items[idx]}")
+                except: pass
     else: bot.send_message(m.chat.id, "Неверно.")
     clients_show(m)
 @bot.message_handler(func=lambda m: m.text == "➕ Создать Клиента")
 def add_u(m):
-    msg = bot.send_message(m.chat.id, "📝 Имя:", reply_markup=back_menu())
+    msg = bot.send_message(m.chat.id, "📝 Имя (латиница):", reply_markup=back_menu())
     bot.register_next_step_handler(msg, add_u_2)
 def add_u_2(m):
     if m.text == "🔙 Отмена": start(m); return
     name = m.text.strip()
     res = call_script('add.sh', name)
-    if "SUCCESS" in res:
+    if "SUCCESS|" in res:
+        parts = res.split('|')
         try:
-            with open(res.split('|')[1], 'rb') as f: bot.send_document(m.chat.id, f, caption=f"✅ {name}")
+            with open(parts[1], 'rb') as f: bot.send_document(m.chat.id, f, caption=f"✅ AmneziaWG: {name}")
         except: pass
-    bot.send_message(m.chat.id, "Готово.", reply_markup=main_menu())
+        if len(parts) > 2 and parts[2] and os.path.exists(parts[2]):
+            try:
+                with open(parts[2], 'rb') as img: bot.send_photo(m.chat.id, img, caption=f"📱 QR: {name}")
+            except: pass
+        bot.send_message(m.chat.id, "Готово.", reply_markup=main_menu())
+    elif "EXIST" in res:
+        bot.send_message(m.chat.id, "⚠️ Клиент с таким именем уже существует.", reply_markup=main_menu())
+    else:
+        bot.send_message(m.chat.id, "❌ Ошибка создания.", reply_markup=main_menu())
 @bot.message_handler(func=lambda m: m.text == "🗑 Удалить Клиента")
 def del_u(m):
     res = call_script('list.sh')
@@ -2261,7 +2419,7 @@ EOF
 
     cat <<EOF > /etc/systemd/system/tgbot.service
 [Unit]
-Description=WG Bot
+Description=AmneziaWG Bot
 After=network.target
 [Service]
 ExecStart=/usr/bin/python3 /root/tg_bot.py
@@ -2274,7 +2432,7 @@ EOF
     systemctl daemon-reload
     systemctl enable tgbot
     systemctl restart tgbot
-    echo "✅ Бот установлен."
+    echo "✅ Бот (AmneziaWG) установлен."
 }
 
 manage_backup() {
@@ -2297,8 +2455,8 @@ manage_backup() {
             1)
                 ARCHIVE="$BACKUP_DIR/vps_backup_$(date '+%Y-%m-%d_%H-%M-%S').tar.gz"
                 PATHS=()
-                [ -d /etc/wireguard ] && PATHS+=("/etc/wireguard")
-                [ -d /root/wg_clients ] && PATHS+=("/root/wg_clients")
+                [ -d "$AWG_DIR" ] && PATHS+=("$AWG_DIR")
+                [ -d "$CLIENT_DIR" ] && PATHS+=("$CLIENT_DIR")
                 [ -d /etc/ipset ] && PATHS+=("/etc/ipset")
                 [ -f /root/.tg_config ] && PATHS+=("/root/.tg_config")
 
@@ -2341,8 +2499,8 @@ manage_backup() {
                         SEL_ARCH="${BACKUPS[$((B_NUM - 1))]}"
                         tar -xzf "$SEL_ARCH" -C /
                         chmod +x "$UP_SCRIPT" 2>/dev/null
-                        systemctl restart wg-quick@wg0 2>/dev/null
-                        echo -e "✅ Восстановлено из \e[1;32m$(basename "$SEL_ARCH")\e[0m и WireGuard перезапущен."
+                        systemctl restart awg-quick@awg0 2>/dev/null
+                        echo -e "✅ Восстановлено из \e[1;32m$(basename "$SEL_ARCH")\e[0m и AmneziaWG перезапущен."
                     else
                         echo "❌ Неверный номер."
                     fi
@@ -2405,11 +2563,11 @@ show_tech_menu() {
         BBR_ST=$([ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ] && echo -e "\e[1;32mВКЛ\e[0m" || echo -e "\e[1;31mВЫКЛ\e[0m")
         echo -e "=== ⚙️ ТЕХНИЧЕСКОЕ ОБСЛУЖИВАНИЕ ==="
         echo "1) 🔄 Рестарт SSH"
-        echo "2) 🚀 Рестарт WireGuard (wg0)"
-        echo "3) ▶️  Запуск WireGuard (wg0)"
-        echo "4) 📊 Состояние WireGuard (wg show)"
-        echo "5) 📂 Показать файлы в /etc/wireguard"
-        echo "6) 📱 ПОКАЗАТЬ QR Выбранного Клиента"
+        echo "2) 🚀 Рестарт AmneziaWG (awg0)"
+        echo "3) ▶️  Запуск AmneziaWG (awg0)"
+        echo "4) 📊 Состояние AmneziaWG (awg show)"
+        echo "5) 📂 Показать файлы в $AWG_DIR"
+        echo "6) 📱 ПОКАЗАТЬ QR Выбранного Клиента (AmneziaWG)"
         echo "7) 🌀 REBOOT (Перезагрузка всей системы)"
         echo -e "8) 🌐 \e[1;32mУПРАВЛЕНИЕ WEB-ПАНЕЛЬЮ\e[0m"
         echo -e "9) 💾 \e[1;36mБЭКАП / ВОССТАНОВЛЕНИЕ\e[0m"
@@ -2421,19 +2579,36 @@ show_tech_menu() {
 
         case $T_OPT in
             1) systemctl restart ssh && echo "✅ SSH перезапущен." ;;
-            2) systemctl restart wg-quick@wg0 && echo "✅ WireGuard перезапущен." ;;
-            3) systemctl start wg-quick@wg0 && echo "✅ WireGuard запущен." ;;
-            4) echo -e "\n\e[1;32m--- Статус WireGuard ---\e[0m"; wg show; echo "------------------------" ;;
-            5) echo -e "\n\e[1;33m--- 📂 ОСНОВНЫЕ КОНФИГИ (/etc/wireguard) ---\e[0m"
-               ls -F /etc/wireguard | grep -v "/"
+            2) systemctl restart awg-quick@awg0 && echo "✅ AmneziaWG перезапущен." ;;
+            3) systemctl start awg-quick@awg0 && echo "✅ AmneziaWG запущен." ;;
+            4) echo -e "\n\e[1;32m--- Статус AmneziaWG ---\e[0m"; awg show; echo "------------------------" ;;
+            5) echo -e "\n\e[1;33m--- 📂 ОСНОВНЫЕ КОНФИГИ ($AWG_DIR) ---\e[0m"
+               [ -d "$AWG_DIR" ] && ls -F "$AWG_DIR" | grep -v "/" || echo "Папка не найдена"
                echo -e "\n\e[1;36m--- 🔑 SSH КЛЮЧИ ($SSH_KEY_DIR) ---\e[0m"
                [ -d "$SSH_KEY_DIR" ] && ls -F "$SSH_KEY_DIR" || echo "Папка не найдена"
                echo -e "\n\e[1;35m--- 👤 КОНФИГИ КЛИЕНТОВ ($CLIENT_DIR) ---\e[0m"
                [ -d "$CLIENT_DIR" ] && ls -F "$CLIENT_DIR" || echo "Папка не найдена"
                echo -e "\n\e[1;33m------------------------------------------\e[0m" ;;
-            6) grep -a "^# Client:" "$WG_CONF" | awk '{print $3}'
-               read -p "Имя юзера для QR: " QN
-               [ -f "$CLIENT_DIR/$QN.conf" ] && qrencode -t ansiutf8 < "$CLIENT_DIR/$QN.conf" || echo "❌ Файл не найден!" ;;
+            6)
+               mapfile -t QR_CLIENTS < <(grep -a "^# Client:" "$AWG_CONF" 2>/dev/null | awk '{print $3}')
+               if [ ${#QR_CLIENTS[@]} -eq 0 ]; then
+                   echo "❌ Клиенты не найдены."
+               else
+                   for idx in "${!QR_CLIENTS[@]}"; do
+                       echo "$((idx + 1))) ${QR_CLIENTS[$idx]}"
+                   done
+                   read -p "Введите номер или имя клиента для QR: " QN
+                   if [[ "$QN" =~ ^[0-9]+$ ]] && [ "$QN" -ge 1 ] && [ "$QN" -le "${#QR_CLIENTS[@]}" ]; then
+                       QN="${QR_CLIENTS[$((QN - 1))]}"
+                   fi
+                   if [ -f "$CLIENT_DIR/$QN.conf" ]; then
+                       echo -e "\n\e[1;32m📱 QR-код для AmneziaWG ($QN):\e[0m"
+                       qrencode -t ansiutf8 < "$CLIENT_DIR/$QN.conf"
+                       echo -e "\e[1;36mФайл: $CLIENT_DIR/$QN.conf\e[0m"
+                   else
+                       echo "❌ Файл $CLIENT_DIR/$QN.conf не найден!"
+                   fi
+               fi ;;
             7) read -p "⚠️ ПЕРЕЗАГРУЗИТЬ VPS? (y/n): " CONFIRM
                [ "$CONFIRM" == "y" ] && reboot ;;
             8) manage_web_panel ;;
@@ -2449,8 +2624,8 @@ show_tech_menu() {
 
 while true; do
     clear; show_infra
-    echo "=== 🛡️ VPS MANAGER v3.4 ==="
-    echo -e "1) 🛠 ПОЛНАЯ УСТАНОВКА"
+    echo "=== 🛡️ VPS MANAGER v4.0 (AmneziaWG) ==="
+    echo -e "1) 🛠 ПОЛНАЯ УСТАНОВКА (AmneziaWG)"
     echo -e "2) 🔐 ЦЕНТР БЕЗОПАСНОСТИ"
     echo -e "3) 🔌 ДОБАВИТЬ ПОРТ"
     echo -e "4) ❌ УДАЛИТЬ ПОРТ"
@@ -2489,7 +2664,7 @@ while true; do
                         current_name=""
                     fi
                 fi
-            done < "$WG_CONF"
+            done < "$AWG_CONF"
 
             echo "----------------------------------------------"
             read -p "Введите ИМЯ или НОМЕР (Enter = Router): " T_NAME_INPUT
@@ -2524,11 +2699,12 @@ while true; do
 
                 echo -e "⚙️ Обработка порта \e[1;33m$EXT_P -> $TARGET_IP:$INT_P\e[0m..."
 
+                cleanup_live_port_rules "$EXT_P"
                 sed -i "/# Port:${EXT_P}\b/d" "$UP_SCRIPT"
                 sed -i "/--dport $EXT_P /d" "$UP_SCRIPT"
                 sed -i "/name PORT_${EXT_P}\b/d" "$UP_SCRIPT"
 
-                ufw allow "$EXT_P" >/dev/null 2>&1
+                ufw allow "$EXT_P" >/dev/null 2>&1 || true
                 sed -i '/^exit 0/d' "$UP_SCRIPT"
 
                 if [ "$H" -ne 0 ]; then
@@ -2545,7 +2721,7 @@ while true; do
                 echo "exit 0" >> "$UP_SCRIPT"
             done
 
-            systemctl restart wg-quick@wg0
+            bash "$UP_SCRIPT" >/dev/null 2>&1
             echo -e "\e[1;32m✅ Все указанные порты проброшены на $T_NAME!\e[0m"
             read -p "Enter..." temp ;;
         4)
@@ -2564,49 +2740,50 @@ while true; do
 
             if grep -qE "(--dport $D_PORT |# Port:${D_PORT}(\b|$))" "$UP_SCRIPT"; then
                 echo -e "♻️ Удаляю правила для порта $D_PORT..."
+                cleanup_live_port_rules "$D_PORT"
                 sed -i "/# Port:${D_PORT}\b/d" "$UP_SCRIPT"
                 sed -i "/--dport $D_PORT /d" "$UP_SCRIPT"
                 sed -i "/PORT_${D_PORT}\b/d" "$UP_SCRIPT"
-                ufw delete allow "$D_PORT" >/dev/null 2>&1
+                ufw delete allow "$D_PORT" >/dev/null 2>&1 || true
 
                 echo -e "✅ Порт $D_PORT успешно удален из системы."
-                systemctl restart wg-quick@wg0
             else
                 echo -e "\e[1;31m❌ Ошибка: Порт $D_PORT не найден в списке активных правил!\e[0m"
             fi
             read -p "Enter..." temp ;;
         5)
-            echo -e "\n\e[1;34m=== 👥 ДОБАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯ (SMART) ===\e[0m"
+            echo -e "\n\e[1;34m=== 👥 ДОБАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯ AmneziaWG (SMART) ===\e[0m"
             read -p "Введите имя (Латиница): " RAW_NAME
 
             NEW_NAME=$(echo "$RAW_NAME" | tr -cd 'a-zA-Z0-9_-')
             [ -z "$NEW_NAME" ] && { echo "❌ Имя не может быть пустым!"; read -p "Enter..." temp; continue; }
 
-            if grep -q "^# Client: ${NEW_NAME}$" "$WG_CONF"; then
+            if grep -q "^# Client: ${NEW_NAME}$" "$AWG_CONF"; then
                 echo "❌ Такое имя уже есть!"; read -p "Enter..." temp; continue
             fi
-            WG_BASE=$(grep "^Address" "$WG_CONF" | head -1 | awk '{print $3}' | cut -d/ -f1 | cut -d. -f1-3)
-            LAST_OCTET=$(grep "AllowedIPs" "$WG_CONF" | grep -oP "$WG_BASE\.\d+" | cut -d. -f4 | sort -rn | head -1)
+            WG_BASE=$(grep "^Address" "$AWG_CONF" | head -1 | awk '{print $3}' | cut -d/ -f1 | cut -d. -f1-3)
+            LAST_OCTET=$(grep "AllowedIPs" "$AWG_CONF" | grep -oP "$WG_BASE\.\d+" | cut -d. -f4 | sort -rn | head -1)
             NEW_IP="$WG_BASE.$(( ${LAST_OCTET:-2} + 1 ))"
 
-            CURRENT_DNS=$(grep "DNS =" "$CLIENT_DIR/Router.conf" 2>/dev/null | awk '{print $3}')
-            CURRENT_DNS=${CURRENT_DNS:-8.8.8.8}
+            CURRENT_DNS=$(grep "^DNS" "$CLIENT_DIR/Router.conf" 2>/dev/null | awk '{print $3}')
+            CURRENT_DNS=${CURRENT_DNS:-9.9.9.9}
 
             echo "Создаем $NEW_NAME ($NEW_IP) [DNS: $CURRENT_DNS]..."
 
-            SRV_PUB=$(grep "PrivateKey" "$WG_CONF" | awk '{print $3}' | wg pubkey)
-            [ -z "$SRV_PUB" ] && SRV_PUB=$(wg show wg0 public-key 2>/dev/null)
+            SRV_PUB=$(grep "^PrivateKey" "$AWG_CONF" | head -1 | awk '{print $3}' | awg pubkey)
+            [ -z "$SRV_PUB" ] && SRV_PUB=$(awg show awg0 public-key 2>/dev/null)
 
             generate_peer_config "$NEW_NAME" "$NEW_IP" "$CURRENT_DNS" "$SRV_PUB" "false"
 
-            echo "✅ Создано. QR-код:"
+            echo -e "✅ Создано. Конфиг: \e[1;36m$CLIENT_DIR/$NEW_NAME.conf\e[0m"
+            echo "📱 QR-код для AmneziaWG:"
             if [ -f "$CLIENT_DIR/$NEW_NAME.conf" ]; then
                 qrencode -t ansiutf8 < "$CLIENT_DIR/$NEW_NAME.conf" 2>/dev/null
             else
                 echo "⚠️ Ошибка: файл конфига не создан."
             fi
 
-            reload_wg_peers
+            reload_awg_peers
             read -p "Enter..." temp ;;
         6)
             echo -e "\n\e[1;34m=== 🗑️ УДАЛЕНИЕ ПОЛЬЗОВАТЕЛЯ (SMART) ===\e[0m"
@@ -2626,7 +2803,7 @@ while true; do
                         current_name=""
                     fi
                 fi
-            done < "$WG_CONF"
+            done < "$AWG_CONF"
 
             [ "$i" -eq 0 ] && { echo "Список пуст."; read -p "Enter..." temp; continue; }
 
@@ -2637,38 +2814,33 @@ while true; do
 
                 echo -e "♻️ Удаление $DEL_NAME и очистка ресурсов..."
 
-                PORTS_REMOVED=0
                 if [ -f "$UP_SCRIPT" ]; then
                     PORTS_TO_CLOSE=$(grep "\-A PREROUTING.*to-destination $DEL_IP" "$UP_SCRIPT" | grep -oP '(?<=dport )\d+' | sort -u)
 
                     for port in $PORTS_TO_CLOSE; do
-                        echo "   -> Закрываю порт $port в UFW..."
-                        ufw delete allow "$port" >/dev/null 2>&1
-                        ufw delete allow "$port/tcp" >/dev/null 2>&1
-                        ufw delete allow "$port/udp" >/dev/null 2>&1
+                        echo "   -> Закрываю порт $port..."
+                        cleanup_live_port_rules "$port"
+                        ufw delete allow "$port" >/dev/null 2>&1 || true
+                        ufw delete allow "$port/tcp" >/dev/null 2>&1 || true
+                        ufw delete allow "$port/udp" >/dev/null 2>&1 || true
                         sed -i "/PORT_${port}\b/d" "$UP_SCRIPT"
                         sed -i "/# Port:${port}\b/d" "$UP_SCRIPT"
-                        PORTS_REMOVED=1
                     done
 
                     sed -i "/$DEL_IP/d" "$UP_SCRIPT"
                     sed -i "/# Client:$DEL_NAME/d" "$UP_SCRIPT"
                 fi
 
-                LINE=$(grep -n "^# Client: ${DEL_NAME}$" "$WG_CONF" | cut -d: -f1 | head -1)
+                LINE=$(grep -n "^# Client: ${DEL_NAME}$" "$AWG_CONF" | cut -d: -f1 | head -1)
                 if [ -n "$LINE" ]; then
                     START=$LINE
                     END=$((LINE + 3))
-                    sed -i "${START},${END}d" "$WG_CONF"
-                    sed -i '/^$/N;/^\n$/D' "$WG_CONF"
+                    sed -i "${START},${END}d" "$AWG_CONF"
+                    sed -i '/^$/N;/^\n$/D' "$AWG_CONF"
 
-                    rm -f "$CLIENT_DIR/$DEL_NAME.conf"
+                    rm -f "$CLIENT_DIR/$DEL_NAME.conf" "/tmp/awg_qr_${DEL_NAME}.png"
                     echo "✅ Пользователь $DEL_NAME и все его порты удалены."
-                    if [ "$PORTS_REMOVED" -eq 1 ]; then
-                        systemctl restart wg-quick@wg0
-                    else
-                        reload_wg_peers
-                    fi
+                    reload_awg_peers
                 fi
             else
                 echo "❌ Неверный номер!"
@@ -2676,7 +2848,7 @@ while true; do
             read -p "Enter..." temp ;;
         7)
             echo -e "\n\e[1;34m=== 🏎️ ИЗМЕНЕНИЕ ЛИМИТА СКОРОСТИ ===\e[0m"
-            [ ! -f "$WG_CONF" ] && { echo "Файл конфига не найден!"; read -p "Enter..." temp; continue; }
+            [ ! -f "$AWG_CONF" ] && { echo "Файл конфига не найден!"; read -p "Enter..." temp; continue; }
 
             declare -a names_list
             declare -A clients_ips
@@ -2702,7 +2874,7 @@ while true; do
                         current_name=""
                     fi
                 fi
-            done < "$WG_CONF"
+            done < "$AWG_CONF"
 
             if [ "$i" -eq 0 ]; then echo "Список пуст."; read -p "Enter..." temp; continue; fi
 
